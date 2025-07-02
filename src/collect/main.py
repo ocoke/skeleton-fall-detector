@@ -939,8 +939,13 @@ class FallDetectionDataCollectorWithConfidence:
                     cv2.putText(display_frame, "WARNING: LOW FPS", 
                                (display_frame.shape[1] // 2 - 100, 30),
                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+                    
+                display_scale = 3
+                scaled_width = display_frame.shape[1] * display_scale
+                scaled_height = display_frame.shape[0] * display_scale
+                display_frame_scaled = cv2.resize(display_frame, (scaled_width, scaled_height), interpolation=cv2.INTER_NEAREST)
                 
-                cv2.imshow("Fall Detection Data Collector [CONFIDENCE]", display_frame)
+                cv2.imshow("Fall Detection Data Collector [CONFIDENCE]", display_frame_scaled)
                 
                 # Handle keyboard input
                 key = cv2.waitKey(1) & 0xFF
