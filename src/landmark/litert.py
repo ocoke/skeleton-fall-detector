@@ -119,7 +119,7 @@ class RealtimePosePredictorTFLite:
         
         try:
             # Load TFLite model
-            self.interpreter = tf.lite.Interpreter(model_path=self.model_path)
+            self.interpreter = tf.lite.Interpreter(model_path=self.model_path, num_threads=4)
             self.interpreter.allocate_tensors()
             
             # Get input and output tensors
