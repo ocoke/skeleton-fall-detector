@@ -107,11 +107,11 @@ class SkeletonDatasetCollector:
         if ret_open != 0:
             raise RuntimeError(f"Failed to open camera (CSI, err={ret_open}).")
 
-        info = self.cam.getCameraInfo()
-        if info:
-            print(f"Camera: {info.name}  {info.width}x{info.height}  type={info.device_type}")
-        else:
-            print("Warning: could not get camera info.")
+        # info = self.cam.getCameraInfo()
+        # if info:
+        #     print(f"Camera: {info.name}  {info.width}x{info.height}  type={info.device_type}")
+        # else:
+        #     print("Warning: could not get camera info.")
 
         try:
             desired = int(self.range_mm)
