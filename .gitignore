@@ -45,3 +45,8 @@ data.zip
 
 *.json
 *.csv
+
+*.zip
+models
+buildsrun_*
+clips*
