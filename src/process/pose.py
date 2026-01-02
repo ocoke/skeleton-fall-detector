@@ -206,6 +206,42 @@ def build_person_mask(depth_raw: np.ndarray,
     mask_f = (mask_p > 0).astype(np.float32)
     return mask_f, area
 
+
+def make_foreground_mask(depth_raw: np.ndarray,
+                         conf_raw: np.ndarray,
+                         bg_depth: np.ndarray,
+                         bg_conf: Optional[np.ndarray],
+                         diff_thr: float = 0.03,
+                         conf_thr: int = 30,
+                         close_iter: int = 1,
+                         dilate_iter: int = 0,
+                         kernel_size: int = 5) -> Optional[np.ndarray]:
+    """
+    Build a binary mask (1=foreground, 0=background) by comparing current depth
+    to a background reference. Pixels similar to background (and with adequate
+    confidence) are suppressed.
+    """
+    if bg_depth.shape != depth_raw.shape:
+        return None
+    valid = np.ones_like(depth_raw, dtype=bool)
+    if conf_raw is not None:
+        valid &= (conf_raw * 255.0 >= conf_thr)
+    if bg_conf is not None and bg_conf.shape == bg_depth.shape:
+        valid &= (bg_conf * 255.0 >= conf_thr)
+
+    diff = np.abs(depth_raw - bg_depth)
+    # background if depth is close *and* valid; otherwise keep as foreground
+    fg = ~(valid & (diff < diff_thr))
+    fg = fg.astype(np.uint8) * 255
+    k = max(1, int(kernel_size))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    if close_iter > 0:
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, kernel, iterations=close_iter)
+    if dilate_iter > 0:
+        fg = cv2.dilate(fg, kernel, iterations=dilate_iter)
+    return fg.astype(np.float32) / 255.0
+
+
 def apply_roi_mask_to_logits(logits: torch.Tensor, mask_01: np.ndarray) -> torch.Tensor:
     if mask_01 is None:
         return logits
@@ -218,26 +254,139 @@ def apply_roi_mask_to_logits(logits: torch.Tensor, mask_01: np.ndarray) -> torch
 
 def draw_pose(img: np.ndarray, xy: np.ndarray, conf: np.ndarray,
               heatmap_thresh: float = 0.3, draw_lines: bool = True,
-              hide_low_conf_points: bool = True) -> np.ndarray:
+              hide_low_conf_points: bool = True,
+              mask_keep: Optional[np.ndarray] = None) -> np.ndarray:
     H, W = img.shape[:2]
     K = xy.shape[0]
+    def on_mask(pt):
+        if mask_keep is None:
+            return True
+        if mask_keep.ndim != 2:
+            return True
+        x, y = pt
+        xi = int(round(x))
+        yi = int(round(y))
+        if not (0 <= xi < mask_keep.shape[1] and 0 <= yi < mask_keep.shape[0]):
+            return False
+        return mask_keep[yi, xi] >= 0.5
     if draw_lines:
         for a,b in COCO17_EDGES:
             if a < K and b < K:
                 xa,ya = xy[a]; xb,yb = xy[b]
                 ca,cb = float(conf[a]), float(conf[b])
                 if 0 <= xa < W and 0 <= ya < H and 0 <= xb < W and 0 <= yb < H:
-                    if (ca+cb)*0.5 >= heatmap_thresh:
+                    if (ca+cb)*0.5 >= heatmap_thresh and on_mask((xa,ya)) and on_mask((xb,yb)):
                         cv2.line(img, (int(xa),int(ya)), (int(xb),int(yb)), (0,255,255), 2)
     for i in range(K):
         x,y = xy[i]; c = float(conf[i])
-        if 0 <= x < W and 0 <= y < H:
+        if 0 <= x < W and 0 <= y < H and on_mask((x,y)):
             if c >= heatmap_thresh:
                 cv2.circle(img, (int(x),int(y)), 4, (0,255,0), -1)
                 cv2.circle(img, (int(x),int(y)), 6, (255,255,255), 1)
             elif not hide_low_conf_points:
                 cv2.circle(img, (int(x),int(y)), 2, (128,128,128), -1)
     return img
+
+
+def infer_scene_dir(npz_path: Path, clips_root: Path) -> Optional[Path]:
+    """
+    If clips are organized as clips_root/<scene>/<label>/<file>, return the scene dir.
+    Returns None for flat layouts clips_root/<label>/<file>.
+    """
+    try:
+        rel = npz_path.relative_to(clips_root)
+    except ValueError:
+        return None
+    parts = rel.parts
+    if not parts:
+        return None
+    if parts[0] in ("pos", "neg", "unsure"):
+        return None
+    return clips_root / parts[0]
+
+
+def find_background_path(npz_path: Path, scene_dir: Optional[Path]) -> Optional[Path]:
+    """
+    Locate a background.npz for the clip. Prefer scene_dir/background.npz if provided,
+    otherwise search a few parent directories of the resolved clip path.
+    """
+    candidates = []
+    if scene_dir is not None:
+        candidates.append(scene_dir / "background.npz")
+
+    res = npz_path.resolve()
+    parents = list(res.parents)[:4]  # clip dir, scene dir, data dir, repo
+    for p in parents:
+        candidates.append(p / "background.npz")
+
+    seen = set()
+    for c in candidates:
+        c = c.resolve()
+        if c in seen:
+            continue
+        seen.add(c)
+        if c.is_file():
+            return c
+    return None
+
+
+def load_background_npz(bg_path: Path) -> Optional[dict]:
+    """Load background depth/conf and collapse time with median for robustness."""
+    try:
+        with np.load(str(bg_path)) as Z:
+            depth = Z["depth"].astype(np.float32)
+            conf = Z.get("conf", None)
+            if conf is not None:
+                conf = conf.astype(np.float32)
+    except Exception as e:
+        print(f"[BG] failed to load {bg_path}: {e}")
+        return None
+
+    if depth.ndim == 3:
+        depth_bg = np.median(depth, axis=0)
+    elif depth.ndim == 2:
+        depth_bg = depth
+    else:
+        print(f"[BG] unexpected depth shape {depth.shape} in {bg_path}")
+        return None
+
+    conf_bg = None
+    if conf is not None:
+        if conf.ndim == 3:
+            conf_bg = np.median(conf, axis=0)
+        elif conf.ndim == 2:
+            conf_bg = conf
+        else:
+            conf_bg = None
+
+    return {"depth": depth_bg, "conf": conf_bg}
+
+
+def gather_clips(clips_root: Path) -> List[Tuple[str, Path, Optional[Path]]]:
+    """
+    Returns list of (label, npz_path, scene_dir). Supports both:
+      clips_root/pos|neg|unsure/*.npz
+      clips_root/<scene>/pos|neg|unsure/*.npz
+    """
+    label_names = ("pos", "neg", "unsure")
+    all_files: List[Tuple[str, Path, Optional[Path]]] = []
+
+    top_level = {lbl: clips_root / lbl for lbl in label_names}
+    if any(p.is_dir() for p in top_level.values()):
+        for lbl, p in top_level.items():
+            if p.is_dir():
+                files = sorted([f for f in p.glob("*.npz") if f.is_file()])
+                all_files += [(lbl, f, None) for f in files]
+        return all_files
+
+    for scene_dir in sorted([d for d in clips_root.iterdir() if d.is_dir()]):
+        for lbl in label_names:
+            p = scene_dir / lbl
+            if not p.is_dir():
+                continue
+            files = sorted([f for f in p.glob("*.npz") if f.is_file()])
+            all_files += [(lbl, f, scene_dir) for f in files]
+    return all_files
 
 # -------------------------- Core Processing -------------------------- #
 
@@ -296,9 +445,16 @@ def process_clip(npz_path: Path,
                  roi_kernel: int = 5,
                  roi_close: int = 1,
                  roi_dilate: int = 0,
+                 bg_data: Optional[dict] = None,
+                 bg_diff: float = 0.03,
+                 bg_conf: int = 30,
+                 bg_close: int = 1,
+                 bg_dilate: int = 0,
+                 mask_thresh: float = 0.50,
                  med_window: int = 1,
                  ema: float = 0.0,
                  save_video: bool = False,
+                 vis_mask: bool = False,
                  fps_default: int = 8,
                  overwrite: bool = False) -> bool:
     """Returns True if processed (or already exists and skipped)."""
@@ -319,6 +475,8 @@ def process_clip(npz_path: Path,
     # Pad offsets (constant per clip given fixed H,W)
     _, pads = pad_to_square(depth[0])  # (l,t,r,b)
     lpad, tpad, rpad, bpad = pads
+    bg_depth = bg_data["depth"] if bg_data else None
+    bg_conf_arr = bg_data.get("conf") if bg_data else None
 
     # Optional video writer
     vw = None
@@ -353,24 +511,58 @@ def process_clip(npz_path: Path,
         # Prepare batch (B,2,240,240)
         batch_in = []
         batch_masks = []  # ROI masks for decoding
+        batch_masks_vis = []
         for t in range(b, b_end):
             d = depth[t]
             c = conf[t]
+            fg_raw_mask = None
+            fg_mask = None
+            if bg_depth is not None:
+                fg_raw = make_foreground_mask(
+                    depth_raw=d, conf_raw=c, bg_depth=bg_depth, bg_conf=bg_conf_arr,
+                    diff_thr=bg_diff, conf_thr=bg_conf, close_iter=bg_close,
+                    dilate_iter=bg_dilate, kernel_size=roi_kernel
+                )
+                if fg_raw is not None:
+                    fg_raw_mask = fg_raw
+                    fg_pad, _ = pad_to_square(fg_raw, out_hw=(240,240))
+                    fg_mask = (fg_pad > 0).astype(np.float32)
+
+            # Pre-mask inputs to model to suppress background signal
+            if fg_raw_mask is not None:
+                d = d * fg_raw_mask
+                c = c * fg_raw_mask
+
             dp, _ = pad_to_square(d)
             cp, _ = pad_to_square(c)
             inp = np.stack([dp, cp], axis=0)  # (2,240,240)
             batch_in.append(inp)
-            if no_roi_mask:
-                batch_masks.append(None)
-            else:
+            roi_mask = None
+            if not no_roi_mask:
                 roi_mask_01, roi_area = build_person_mask(
                     depth_raw=d, conf_raw=c,
                     out_hw=(240,240), conf_thr=roi_conf,
                     depth_min=roi_depth_min, depth_max=roi_depth_max,
                     close_iter=roi_close, dilate_iter=roi_dilate, kernel_size=roi_kernel
                 )
-                # Only use mask if area is reasonable; tiny areas likely noise
-                batch_masks.append(roi_mask_01 if roi_area >= 200 else None)
+                roi_mask = roi_mask_01 if roi_area >= 200 else None
+
+            combined_mask = None
+            if fg_mask is not None and roi_mask is not None:
+                combined_mask = fg_mask * roi_mask
+            elif fg_mask is not None:
+                combined_mask = fg_mask
+            else:
+                combined_mask = roi_mask
+
+            mask_for_logits = None
+            if combined_mask is not None:
+                mask_bin = (combined_mask >= mask_thresh).astype(np.float32)
+                mask_for_logits = mask_bin
+                batch_masks_vis.append(mask_bin)
+            else:
+                batch_masks_vis.append(None)
+            batch_masks.append(mask_for_logits)
         batch_np = np.stack(batch_in, axis=0).astype(np.float32)  # (B,2,240,240)
         batch_t = torch.from_numpy(batch_np).to(device)
         batch_t = batch_t.contiguous(memory_format=torch.channels_last)
@@ -393,6 +585,17 @@ def process_clip(npz_path: Path,
         for i, t in enumerate(range(b, b_end)):
             xy = xy_b[i]
             kc = conf_b[i]
+            mask_bin_cur = batch_masks_vis[i] if i < len(batch_masks_vis) else None
+            if mask_bin_cur is not None:
+                Wm = mask_bin_cur.shape[1]
+                Hm = mask_bin_cur.shape[0]
+                xi = np.clip(np.round(xy[:,0]).astype(np.int32), 0, Wm-1)
+                yi = np.clip(np.round(xy[:,1]).astype(np.int32), 0, Hm-1)
+                mask_vals = mask_bin_cur[yi, xi]
+                bad = mask_vals < 0.5
+                if bad.any():
+                    kc[bad] = 0.0  # zero confidence if keypoint lands on suppressed region
+                    xy[bad] = np.nan  # invalidate coords for suppressed points
 
             # Person present?
             valid_mask = kc >= heatmap_thresh
@@ -407,6 +610,9 @@ def process_clip(npz_path: Path,
                     med_buf.pop(0)
                 med_stack = np.stack(med_buf, axis=0)
                 med_xy = np.nanmedian(med_stack, axis=0)
+                if mask_bin_cur is not None:
+                    # Keep masked-out joints invalid even if previous frames had values
+                    med_xy[np.isnan(xy)] = np.nan
                 xy = np.where(np.isnan(med_xy), xy, med_xy)
 
             if 0.0 < ema < 1.0 and present[t]:
@@ -439,7 +645,17 @@ def process_clip(npz_path: Path,
                 disp = cv2.cvtColor(dp, cv2.COLOR_GRAY2BGR)
                 # Overdraw low-confidence as black (preview style) but only for display
                 disp[cp < 30] = (0,0,0)
-                draw_pose(disp, xy, kc, heatmap_thresh=heatmap_thresh, draw_lines=True, hide_low_conf_points=True)
+                if vis_mask:
+                    mask_vis = batch_masks_vis[i]
+                    if mask_vis is not None:
+                        mv = np.clip(mask_vis, 0.0, 1.0)
+                        inv = (1.0 - mv)
+                        color = np.zeros_like(disp, dtype=np.uint8)
+                        color[...,2] = (inv * 255).astype(np.uint8)  # red for suppressed background
+                        color[...,1] = (mv * 64).astype(np.uint8)    # soft green for kept area
+                        disp = cv2.addWeighted(disp, 1.0, color, 0.4, 0)
+                draw_pose(disp, xy, kc, heatmap_thresh=heatmap_thresh, draw_lines=True,
+                          hide_low_conf_points=True, mask_keep=mask_vis)
                 disp = np.ascontiguousarray(disp, dtype=np.uint8)
                 vw.write(disp)
 
@@ -493,11 +709,18 @@ def main():
     ap.add_argument("--roi-kernel", type=int, default=5)
     ap.add_argument("--roi-close", type=int, default=1)
     ap.add_argument("--roi-dilate", type=int, default=0)
+    # Background suppression (scene-level background.npz)
+    ap.add_argument("--bg-diff", type=float, default=0.03, help="Depth delta (0-1) vs background to consider foreground")
+    ap.add_argument("--bg-conf", type=int, default=30, help="Min conf (0-255) for background suppression")
+    ap.add_argument("--bg-close", type=int, default=1, help="Morph close iterations for background mask")
+    ap.add_argument("--bg-dilate", type=int, default=0, help="Dilate iterations for background mask")
+    ap.add_argument("--mask-thresh", type=float, default=0.20, help="Threshold on combined ROI/bg mask before suppressing heatmaps")
     # Smoothing
     ap.add_argument("--med-window", type=int, default=1)
     ap.add_argument("--ema", type=float, default=0.0)
     # Video
     ap.add_argument("--save-video", action="store_true")
+    ap.add_argument("--vis-mask", action="store_true", help="Overlay ROI/background mask in saved video")
     ap.add_argument("--fps-default", type=int, default=8)
     # Misc
     ap.add_argument("--overwrite", action="store_true")
@@ -528,19 +751,39 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Enumerate pos/neg/unsure
-    label_dirs = [("pos", clips_root/"pos"), ("neg", clips_root/"neg"), ("unsure", clips_root/"unsure")]
-    all_files: List[Tuple[str, Path]] = []
-    for lbl, p in label_dirs:
-        if p.is_dir():
-            files = sorted([f for f in p.glob("*.npz") if f.is_file()])
-            all_files += [(lbl, f) for f in files]
+    # Enumerate clips (supports scene/<label> or flat <label>)
+    all_files = gather_clips(clips_root)
     print(f"[INFO] Found {len(all_files)} labeled clips under {clips_root}")
 
+    bg_cache = {}
     processed = 0
-    for i, (lbl, f) in enumerate(all_files):
+    for i, (lbl, f, scene_dir) in enumerate(all_files):
         if args.limit and processed >= args.limit:
             break
+
+        bg_data = None
+        # Try scene-specific background once per scene
+        bg_key = None
+        if scene_dir is not None:
+            bg_key = scene_dir.resolve()
+            if bg_key not in bg_cache:
+                bg_path = find_background_path(f, scene_dir)
+                bg_cache[bg_key] = load_background_npz(bg_path) if bg_path else None
+                if bg_cache[bg_key] is not None:
+                    print(f"[BG] Loaded {bg_path} for scene {scene_dir.name}")
+        else:
+            # Flat layout: still try to find a nearby background alongside the clip
+            bg_path = find_background_path(f, None)
+            if bg_path:
+                bg_key = bg_path.resolve()
+                if bg_key not in bg_cache:
+                    bg_cache[bg_key] = load_background_npz(bg_path)
+                    if bg_cache[bg_key] is not None:
+                        print(f"[BG] Loaded {bg_path} for clips under {clips_root}")
+
+        if bg_key is not None:
+            bg_data = bg_cache.get(bg_key)
+
         t0 = time.time()
         ok = process_clip(
             npz_path=f, label_name=lbl, model=model, device=device, out_dir=out_dir,
@@ -549,7 +792,10 @@ def main():
             no_roi_mask=args.no_roi_mask, roi_conf=args.roi_conf,
             roi_depth_min=args.roi_depth_min, roi_depth_max=args.roi_depth_max,
             roi_kernel=args.roi_kernel, roi_close=args.roi_close, roi_dilate=args.roi_dilate,
+            bg_data=bg_data, bg_diff=args.bg_diff, bg_conf=args.bg_conf,
+            bg_close=args.bg_close, bg_dilate=args.bg_dilate, mask_thresh=args.mask_thresh,
             med_window=args.med_window, ema=args.ema, save_video=args.save_video,
+            vis_mask=args.vis_mask,
             fps_default=args.fps_default, overwrite=args.overwrite
         )
         dt = time.time() - t0

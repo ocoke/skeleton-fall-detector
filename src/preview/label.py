@@ -85,6 +85,7 @@ def main():
     cv2.createTrackbar("conf_thr (preview)", "labeler", 0, 255, lambda v: None)
 
     i = args.resume_from
+    print(files[i:])
     while i < len(files):
         f = files[i]
         conf_thr = cv2.getTrackbarPos("conf_thr (preview)", "labeler")
