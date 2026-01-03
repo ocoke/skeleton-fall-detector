@@ -68,16 +68,26 @@ class PoseSequenceDataset(Dataset):
         xy_240 = Z["xy_240"].astype(np.float32)   # (t,K,2)
         kp_conf = Z["kp_conf"].astype(np.float32) # (t,K)
         present = Z["present"].astype(np.uint8)   # (t,)
-        # frame mask: enough confident kps?
-        frame_ok = (kp_conf >= 0.30).sum(axis=1) >= self.min_kps
-        frame_ok = frame_ok & (present > 0)
-        # build features
-        X, _ = build_sequence_features(xy_240, kp_conf, present, ema=self.ema)  # (t,K,F)
-        # If there are zero valid frames, keep zeros but mask all 0
-        mask_t = frame_ok.astype(np.float32)
-        # fix lengths
-        X = self._fix_length(X)              # (T,K,F)
-        mask_t = self._fix_length(mask_t)    # (T,)
+        frame_conf = Z["frame_conf"].astype(np.float32) if "frame_conf" in Z.files else None
+        valid_kps  = Z["valid_kps"].astype(np.uint8)    if "valid_kps"  in Z.files else None
+
+        if valid_kps is not None:
+            frame_ok = (valid_kps >= self.min_kps) & (present > 0)
+        else:
+            frame_ok = (kp_conf >= 0.30).sum(axis=1) >= self.min_kps
+            frame_ok = frame_ok & (present > 0)
+
+        X, _ = build_sequence_features(xy_240, kp_conf, present, ema=self.ema, conf_thresh=0.30)
+
+        if frame_conf is None:
+            # fallback if older npz: top-6 mean
+            k_top = min(6, kp_conf.shape[1])
+            topk = np.partition(kp_conf, -k_top, axis=1)[:, -k_top:]
+            frame_conf = topk.mean(axis=1).astype(np.float32)
+            frame_conf[present == 0] = 0.0
+
+        mask_t = frame_ok.astype(np.float32) * frame_conf.astype(np.float32)
+
 
         X = torch.from_numpy(X)              # float32
         y = torch.tensor(1 if y == 1 else 0, dtype=torch.long)
