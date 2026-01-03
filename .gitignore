@@ -50,4 +50,5 @@ data.zip
 models
 buildsrun_*
 clips*
-builds
+builds/
+builds/*
