@@ -23,6 +23,7 @@ import torch.nn as nn
 ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.append(str(ROOT))
+sys.path.append(str(ROOT / "src"))
 
 from src.model.helpers import build_sequence_features
 
