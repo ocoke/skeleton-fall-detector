@@ -42,20 +42,23 @@ class PoseGRUAttnClassifier(nn.Module):
         h, _ = self.gru(x)         # (B,T,H)
 
         if mask_t is not None:
-            mask_t = mask_t.to(h.device).float()            # (B,T)
-            a = self.att(h).squeeze(-1)                     # (B,T)
-            a_masked = a.masked_fill(mask_t <= 0, -1e9)     # very negative where invalid
-            w = torch.softmax(a_masked, dim=1)              # (B,T)
+          m = mask_t.to(h.device).float()          # (B,T) in [0..1]
+          a = self.att(h).squeeze(-1)              # (B,T)
 
-            # Fallback: if a whole sequence is masked-out, use unmasked attention
-            all_zero = (mask_t.sum(dim=1, keepdim=True) == 0)  # (B,1) bool
-            if all_zero.any():
-                w_fallback = torch.softmax(a, dim=1)
-                w = torch.where(all_zero, w_fallback, w)
+          a = a.masked_fill(m <= 0, -1e9)
+          a = a + torch.log(torch.clamp(m, min=1e-6))  # quality bias
 
-            pooled = torch.sum(h * w.unsqueeze(-1), dim=1)  # (B,H)
+          w = torch.softmax(a, dim=1)
+
+          all_zero = (m.sum(dim=1, keepdim=True) <= 0)
+          if all_zero.any():
+              w_fallback = torch.softmax(self.att(h).squeeze(-1), dim=1)
+              w = torch.where(all_zero, w_fallback, w)
+
+          pooled = torch.sum(h * w.unsqueeze(-1), dim=1)
         else:
             pooled = h.mean(dim=1)
+
 
         logit = self.head(pooled).squeeze(-1)  # (B,)
         return logit
