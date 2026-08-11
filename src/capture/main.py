@@ -182,7 +182,7 @@ class SkeletonDatasetCollector:
             depth=depth.astype(np.float16),
             conf=conf.astype(np.float16),
             times=times,
-            meta_json=np.string_(json.dumps(meta))
+            meta_json=np.bytes_(json.dumps(meta))
         )
         print(f"[REC] Saved session to {session_npz}  (frames={n})")
 
@@ -227,7 +227,7 @@ class SkeletonDatasetCollector:
                 depth=d,
                 conf=c,
                 times=sub_times.astype(np.float32),
-                meta_json=np.string_(json.dumps(meta))
+                meta_json=np.bytes_(json.dumps(meta))
             )
         print(f"[SPLIT] Wrote {len(windows)} clips to {clips_dir} (mode={mode}, win={win}, stride={stride})")
 

@@ -1,95 +1,107 @@
-import os, json, math, random
+"""Split-aware pose sequence dataset for the COCO-17 GRU contract."""
+
+from __future__ import annotations
+
 from pathlib import Path
-from typing import List, Tuple, Optional, Dict
+from typing import List, Optional, Tuple
 
 import numpy as np
 import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 
-from model.helpers import build_sequence_features
+try:
+    from .helpers import build_sequence_features
+except ImportError:  # pragma: no cover - direct script compatibility
+    from src.model.helpers import build_sequence_features
+
 
 class PoseSequenceDataset(Dataset):
-    """
-    Expects:
-      root/
-        pos/*.pose.npz
-        neg/*.pose.npz
-        (unsure/*.pose.npz)   # skipped by default
-    Returns:
-      feats: (T, K, F) float32
-      label: int64 in {0,1}
-      mask_t: (T,) float32  -- frame-level mask (>= min_kps confident kps)
-    """
-    def __init__(self,
-                 root: str,
-                 T: int = 24,
-                 include_unsure: bool = False,
-                 min_kps: int = 6,
-                 ema: float = 0.0):
+    """Load only ``root/<split>/<label>`` (or a legacy label root)."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        split: Optional[str] = None,
+        T: int = 24,
+        include_unsure: bool = False,
+        min_kps: int = 6,
+        ema: float = 0.0,
+        conf_thresh: float = 0.30,
+    ):
         super().__init__()
         self.root = Path(root)
-        self.T = T
-        self.include_unsure = include_unsure
+        if split is not None and split not in ("train", "val", "test"):
+            raise ValueError("split must be train, val, or test")
+        self.split = split
+        self.data_dir = self.root / split if split is not None else self.root
+        if not self.data_dir.is_dir():
+            raise RuntimeError(f"pose split directory not found: {self.data_dir}")
+        self.T = int(T)
+        self.include_unsure = bool(include_unsure)
         self.min_kps = int(min_kps)
         self.ema = float(ema)
+        self.conf_thresh = float(conf_thresh)
+        if self.T <= 0 or self.min_kps < 0 or not 0.0 <= self.conf_thresh <= 1.0:
+            raise ValueError("invalid sequence or feature threshold configuration")
 
-        self.items: List[Tuple[str, int]] = []  # (path, label)
-        for lbl, y in [("pos", 1), ("neg", 0), ("unsure", -1)]:
-            d = self.root / lbl
-            if not d.is_dir(): continue
-            for f in sorted(d.glob("*.pose.npz")):
-                if y == -1 and not include_unsure:
-                    continue
-                self.items.append((str(f), y))
-        if len(self.items) == 0:
-            raise RuntimeError(f"No .pose.npz found under {self.root}")
+        self.items: List[Tuple[str, int]] = []
+        for label_name, label in (("pos", 1), ("neg", 0), ("unsure", -1)):
+            directory = self.data_dir / label_name
+            if not directory.is_dir():
+                continue
+            if label == -1 and not include_unsure:
+                continue
+            self.items.extend((str(path), label) for path in sorted(directory.glob("*.pose.npz")))
+        if not self.items:
+            raise RuntimeError(f"No .pose.npz found under {self.data_dir}")
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.items)
 
-    def _fix_length(self, arr: np.ndarray) -> np.ndarray:
-        """Center-crop or pad along time to length T."""
-        t = arr.shape[0]
-        if t == self.T:
-            return arr
-        if t > self.T:
-            # center crop
-            s = (t - self.T) // 2
-            return arr[s:s+self.T]
-        # pad at end
-        pad_shape = (self.T - t,) + arr.shape[1:]
-        pad = np.zeros(pad_shape, dtype=arr.dtype)
-        return np.concatenate([arr, pad], axis=0)
+    def _fix_length(self, array: np.ndarray, pad_value: float | int = 0) -> np.ndarray:
+        """Center-crop or right-pad the temporal axis to the configured length."""
+        length = array.shape[0]
+        if length == self.T:
+            return array
+        if length > self.T:
+            start = (length - self.T) // 2
+            return array[start:start + self.T]
+        pad_shape = (self.T - length,) + array.shape[1:]
+        pad = np.full(pad_shape, pad_value, dtype=array.dtype)
+        return np.concatenate((array, pad), axis=0)
 
-    def __getitem__(self, idx):
-        path, y = self.items[idx]
-        Z = np.load(path)
-        xy_240 = Z["xy_240"].astype(np.float32)   # (t,K,2)
-        kp_conf = Z["kp_conf"].astype(np.float32) # (t,K)
-        present = Z["present"].astype(np.uint8)   # (t,)
-        frame_conf = Z["frame_conf"].astype(np.float32) if "frame_conf" in Z.files else None
-        valid_kps  = Z["valid_kps"].astype(np.uint8)    if "valid_kps"  in Z.files else None
+    def __getitem__(self, index: int):
+        path, label = self.items[index]
+        with np.load(path, allow_pickle=False) as archive:
+            xy_240 = archive["xy_240"].astype(np.float32)
+            kp_conf = archive["kp_conf"].astype(np.float32)
+            archived_present = archive["present"].astype(np.uint8)
+            detected = archive["detected"].astype(np.uint8) if "detected" in archive.files else archived_present
 
-        if valid_kps is not None:
-            frame_ok = (valid_kps >= self.min_kps) & (present > 0)
-        else:
-            frame_ok = (kp_conf >= 0.30).sum(axis=1) >= self.min_kps
-            frame_ok = frame_ok & (present > 0)
+        if xy_240.ndim != 3 or xy_240.shape[1:] != (17, 2):
+            raise ValueError(f"invalid xy_240 shape in {path}: {xy_240.shape}")
+        if kp_conf.shape != xy_240.shape[:2] or archived_present.shape != (xy_240.shape[0],):
+            raise ValueError(f"inconsistent temporal arrays in {path}")
 
-        X, _ = build_sequence_features(xy_240, kp_conf, present, ema=self.ema, conf_thresh=0.30)
+        xy_240 = self._fix_length(xy_240, np.nan)
+        kp_conf = self._fix_length(kp_conf, 0.0)
+        detected = self._fix_length(detected, 0)
+        finite = np.isfinite(xy_240).all(axis=2)
+        valid_kps = (finite & (kp_conf >= self.conf_thresh)).sum(axis=1).astype(np.uint8)
+        # V9 feature masks are deliberately recomputed for every tuning trial.
+        present = ((detected > 0) & (valid_kps >= self.min_kps)).astype(np.uint8)
+        top_count = min(6, kp_conf.shape[1])
+        top_scores = np.partition(kp_conf, -top_count, axis=1)[:, -top_count:]
+        frame_conf = top_scores.mean(axis=1).astype(np.float32)
+        frame_conf[present == 0] = 0.0
 
-        if frame_conf is None:
-            # fallback if older npz: top-6 mean
-            k_top = min(6, kp_conf.shape[1])
-            topk = np.partition(kp_conf, -k_top, axis=1)[:, -k_top:]
-            frame_conf = topk.mean(axis=1).astype(np.float32)
-            frame_conf[present == 0] = 0.0
-
-        mask_t = frame_ok.astype(np.float32) * frame_conf.astype(np.float32)
-
-
-        X = torch.from_numpy(X)              # float32
-        y = torch.tensor(1 if y == 1 else 0, dtype=torch.long)
-        mask_t = torch.from_numpy(mask_t)
-        return X, y, mask_t
+        features, _ = build_sequence_features(
+            xy_240, kp_conf, present, ema=self.ema, conf_thresh=self.conf_thresh,
+        )
+        frame_ok = (valid_kps >= self.min_kps) & (present > 0)
+        mask_t = frame_ok.astype(np.float32) * frame_conf
+        return (
+            torch.from_numpy(features),
+            torch.tensor(1 if label == 1 else 0, dtype=torch.long),
+            torch.from_numpy(mask_t),
+        )

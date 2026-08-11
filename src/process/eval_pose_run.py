@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Evaluate a pose_v6 run folder (builds/pose_run_*) for quality/stability metrics.
+Evaluate a v6 or v9 pose run folder for quality/stability metrics.
 
 This script reads the *.pose.npz outputs and summarizes:
   - presence/dropout rates
@@ -8,7 +8,7 @@ This script reads the *.pose.npz outputs and summarizes:
   - frame_conf statistics
   - motion speed and jump/teleport rates
 
-It does NOT measure inference speed; run pose_v6 on the Pi for that.
+It validates estimator provenance but does not measure extraction speed.
 """
 
 import argparse
@@ -28,6 +28,45 @@ def infer_label(path: Path) -> str:
         if part in ("pos", "neg", "unsure"):
             return part
     return "unknown"
+
+
+def decode_json_scalar(value) -> Dict[str, object]:
+    if isinstance(value, np.ndarray):
+        value = value.item()
+    if isinstance(value, (bytes, bytearray, np.bytes_)):
+        value = bytes(value).decode("utf-8")
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise ValueError("model_json must encode an object")
+    return parsed
+
+
+def validate_provenance(pose_files: List[Path]) -> Dict[str, object]:
+    estimators = set()
+    checkpoint_hashes = set()
+    schema_versions = set()
+    manifest_hashes = set()
+    for path in pose_files:
+        with np.load(path, allow_pickle=False) as archive:
+            if "model_json" not in archive.files:
+                raise ValueError(f"missing model_json: {path}")
+            info = decode_json_scalar(archive["model_json"])
+        estimator = info.get("estimator", info.get("arch", "unknown"))
+        estimators.add(str(estimator))
+        if info.get("checkpoint_sha256"):
+            checkpoint_hashes.add(str(info["checkpoint_sha256"]))
+        if info.get("pose_schema_version") is not None:
+            schema_versions.add(int(info["pose_schema_version"]))
+        if info.get("manifest_sha256"):
+            manifest_hashes.add(str(info["manifest_sha256"]))
+    if len(estimators) != 1 or len(checkpoint_hashes) > 1 or len(schema_versions) > 1 or len(manifest_hashes) > 1:
+        raise ValueError("pose run mixes incompatible estimator provenance")
+    return {
+        "estimator": next(iter(estimators)),
+        "checkpoint_sha256": next(iter(checkpoint_hashes), None),
+        "pose_schema_version": next(iter(schema_versions), None),
+        "manifest_sha256": next(iter(manifest_hashes), None),
+    }
 
 
 def summarize(values: List[float]) -> Dict[str, float]:
@@ -202,8 +241,8 @@ def compute_clip_metrics(path: Path,
 
 
 def main():
-    ap = argparse.ArgumentParser("Evaluate pose_v6 run folder (.pose.npz outputs)")
-    ap.add_argument("--run-dir", required=True, type=str, help="Path to builds/pose_run_*")
+    ap = argparse.ArgumentParser("Evaluate a pose run folder (.pose.npz outputs)")
+    ap.add_argument("--run-dir", required=True, type=str, help="Path to a whole run or one split")
     ap.add_argument("--conf-thresh", type=float, default=0.30, help="KP confidence threshold")
     ap.add_argument("--min-kps", type=int, default=6, help="Min confident kps per frame")
     ap.add_argument("--jump-px", type=float, default=30.0, help="Large motion threshold in pixels")
@@ -221,6 +260,8 @@ def main():
         raise SystemExit(f"No .pose.npz files found under: {run_dir}")
 
     manifest_path = run_dir / "run_manifest.json"
+    if not manifest_path.is_file() and (run_dir.parent / "run_manifest.json").is_file():
+        manifest_path = run_dir.parent / "run_manifest.json"
     run_manifest = None
     if manifest_path.is_file():
         try:
@@ -248,9 +289,20 @@ def main():
         per_label[label].update(res["agg"])
         per_clip_brief.append(res["brief"])
 
+    provenance = validate_provenance(pose_files)
+    if run_manifest:
+        run_model = run_manifest.get("model", {})
+        run_estimator = run_model.get("estimator", run_manifest.get("estimator"))
+        run_checkpoint = run_model.get("checkpoint_sha256", run_manifest.get("model_sha256"))
+        if run_estimator and run_estimator != provenance["estimator"]:
+            raise ValueError("run manifest estimator does not match pose archives")
+        if run_checkpoint and provenance["checkpoint_sha256"] and run_checkpoint != provenance["checkpoint_sha256"]:
+            raise ValueError("run manifest checkpoint does not match pose archives")
+
     summary = {
         "run_dir": str(run_dir),
         "run_manifest": run_manifest,
+        "provenance": provenance,
         "args": vars(args),
         "overall": overall.summary(),
         "per_label": {k: v.summary() for k, v in per_label.items()},

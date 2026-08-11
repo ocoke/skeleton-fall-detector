@@ -1,11 +1,18 @@
 .DS_Store
 *.log
 *.pth
+*.pt
+*.pose.npz
 *.pyc
 *.swp
 loss_graph.png
 __pycache__
 test_src/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
 
 .idea/
 

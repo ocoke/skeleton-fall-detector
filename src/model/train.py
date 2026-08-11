@@ -1,202 +1,283 @@
-import os, time, random
+#!/usr/bin/env python3
+"""Train and select the v9 GRU using only fixed train and validation splits."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import itertools
+import json
+import random
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any
+
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, Subset
-import os, json, math, random
-from pathlib import Path
-from typing import List, Tuple, Optional, Dict
+import yaml
+from torch.utils.data import DataLoader
 
-import numpy as np
-import torch
-import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
-
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-
-from src.model.model import PoseGRUAttnClassifier
 from src.model.dataset import PoseSequenceDataset
+from src.model.model import PoseGRUAttnClassifier
 
 
+def seed_everything(seed: int) -> None:
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch, "use_deterministic_algorithms"):
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
-DATA_ROOT   = "./pose_run_3"     # PoseSequenceDataset root
-SAVE_PATH   = "/content/drive/MyDrive/NewTrainingFolder/260102_gru_t1.pth"
-T           = 24
-BATCH_SIZE  = 64
-EPOCHS      = 75
-LR          = 1e-3
-WD          = 1e-4
-TRAIN_FRAC  = 0.8
-SEED        = 42
-DEVICE      = ("mps" if torch.backends.mps.is_available()
-               else "cuda" if torch.cuda.is_available()
-               else "cpu")
 
-# -------------- Repro --------------
-random.seed(SEED); np.random.seed(SEED); torch.manual_seed(SEED)
-if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(SEED)
+def resolve_device(requested: str) -> torch.device:
+    if requested != "auto":
+        return torch.device(requested)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
 
-# ----------------- Dataset -----------------
-# Assumes PoseSequenceDataset & build_sequence_features are already defined in your notebook.
-ds = PoseSequenceDataset(root=DATA_ROOT, T=T, include_unsure=False, min_kps=6, ema=0.0)
 
-# Stratified split
-items = ds.items
-labels_np = np.array([1 if y == 1 else 0 for _, y in items], dtype=np.int64)
-pos_idx = np.where(labels_np == 1)[0].tolist()
-neg_idx = np.where(labels_np == 0)[0].tolist()
+def confusion(y: np.ndarray, p: np.ndarray, threshold: float) -> tuple[int, int, int, int]:
+    prediction = p >= threshold
+    return (
+        int((prediction & (y == 1)).sum()), int((~prediction & (y == 0)).sum()),
+        int((prediction & (y == 0)).sum()), int((~prediction & (y == 1)).sum()),
+    )
 
-rng = np.random.RandomState(SEED)
-rng.shuffle(pos_idx); rng.shuffle(neg_idx)
 
-def take_split(idxs, frac):
-    n = len(idxs); n_tr = int(round(n * frac))
-    return idxs[:n_tr], idxs[n_tr:]
+def pr_auc(y: np.ndarray, p: np.ndarray) -> float:
+    positives = int((y == 1).sum())
+    if positives == 0:
+        return float("nan")
+    order = np.argsort(-p, kind="stable")
+    ranked = y[order]
+    tp = np.cumsum(ranked == 1); fp = np.cumsum(ranked == 0)
+    precision = tp / np.maximum(tp + fp, 1)
+    recall = tp / positives
+    return float(np.sum(np.diff(np.concatenate(([0.0], recall))) * precision))
 
-pos_tr, pos_va = take_split(pos_idx, TRAIN_FRAC)
-neg_tr, neg_va = take_split(neg_idx, TRAIN_FRAC)
 
-train_indices = pos_tr + neg_tr
-val_indices   = pos_va + neg_va
-rng.shuffle(train_indices); rng.shuffle(val_indices)
+def classification_metrics(y: np.ndarray, p: np.ndarray, threshold: float = 0.5) -> dict[str, float | int]:
+    tp, tn, fp, fn = confusion(y, p, threshold)
+    precision = tp / max(1, tp + fp); recall = tp / max(1, tp + fn)
+    return {
+        "tp": tp, "tn": tn, "fp": fp, "fn": fn,
+        "precision": precision, "recall": recall,
+        "f1": 2 * precision * recall / max(1e-12, precision + recall),
+        "pr_auc": pr_auc(y, p),
+    }
 
-train_ds = Subset(ds, train_indices)
-val_ds   = Subset(ds, val_indices)
 
-print(f"[info] Dataset: total={len(ds)} | train={len(train_ds)} | val={len(val_ds)} "
-      f"(train pos={len(pos_tr)}, neg={len(neg_tr)}; val pos={len(pos_va)}, neg={len(neg_va)})")
+def best_f1_threshold(y: np.ndarray, p: np.ndarray) -> tuple[float, dict[str, float | int]]:
+    candidates = np.unique(np.concatenate(([0.0, 0.5, 1.0], p)))
+    best_threshold = 0.5; best_metrics = classification_metrics(y, p, best_threshold)
+    for threshold in candidates:
+        metrics = classification_metrics(y, p, float(threshold))
+        key = (float(metrics["f1"]), float(metrics["recall"]), -float(threshold))
+        best_key = (float(best_metrics["f1"]), float(best_metrics["recall"]), -best_threshold)
+        if key > best_key:
+            best_threshold, best_metrics = float(threshold), metrics
+    return best_threshold, best_metrics
 
-# --------- DataLoaders ---------
-pin = (DEVICE in ("cuda","mps"))
-train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,  num_workers=2, pin_memory=pin)
-val_loader   = DataLoader(val_ds,   batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=pin)
 
-# --------- Infer shapes ---------
-X0, _, _ = ds[0]  # (T,K,F)
-K = X0.shape[1]
-F_IN = X0.shape[2]
-print(f"[info] Feature shape: T={T}, K={K}, F_in={F_IN}")
+@dataclass(frozen=True)
+class Trial:
+    stage: int
+    trial_id: str
+    kp_conf_threshold: float
+    min_kps: int
+    hidden_size: int
+    mlp_size: int
+    dropout: float
+    learning_rate: float
 
-# --------- Model / Loss / Opt ---------
-model = PoseGRUAttnClassifier(k=K, f=F_IN, hid=128, mlp=128, dropout=0.10).to(DEVICE)
 
-# class imbalance weight from *train* split
-y_train = labels_np[train_indices]
-n_pos = int((y_train == 1).sum()); n_neg = int((y_train == 0).sum())
-pos_weight = float(n_neg / max(1, n_pos)) if n_pos > 0 else 1.0
-criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight], device=DEVICE))
-optim = torch.optim.Adam(model.parameters(), lr=LR, weight_decay=WD)
+def _loaders(data_root: Path, trial: Trial, config: dict[str, Any], seed: int, device: torch.device):
+    common = dict(
+        T=int(config["sequence_length"]), min_kps=trial.min_kps,
+        conf_thresh=trial.kp_conf_threshold,
+        ema=float(config["feature_defaults"].get("ema", 0.0)),
+    )
+    train_set = PoseSequenceDataset(data_root, split="train", **common)
+    val_set = PoseSequenceDataset(data_root, split="val", **common)
+    if len(train_set) != 924 or len(val_set) != 198:
+        raise RuntimeError(f"fixed split artifact counts must be train=924 and val=198, got {len(train_set)} and {len(val_set)}")
+    generator = torch.Generator().manual_seed(seed)
+    kwargs = dict(
+        batch_size=int(config["batch_size"]), num_workers=int(config.get("num_workers", 0)),
+        pin_memory=device.type == "cuda",
+    )
+    return (
+        DataLoader(train_set, shuffle=True, generator=generator, **kwargs),
+        DataLoader(val_set, shuffle=False, **kwargs),
+        train_set, val_set,
+    )
 
-# -------------- Metrics --------------
+
 @torch.no_grad()
-def metrics_from_probs(p: torch.Tensor, y: torch.Tensor, thr: float = 0.5):
-    """
-    p: (N,) torch float on CPU
-    y: (N,) torch long on CPU
-    """
-    pred = (p >= thr).long()
-    tp = ((pred == 1) & (y == 1)).sum().item()
-    tn = ((pred == 0) & (y == 0)).sum().item()
-    fp = ((pred == 1) & (y == 0)).sum().item()
-    fn = ((pred == 0) & (y == 1)).sum().item()
-    acc = (tp + tn) / max(1, tp + tn + fp + fn)
-    prec = tp / max(1, tp + fp)
-    rec  = tp / max(1, tp + fn)
-    f1   = (2*prec*rec) / max(1e-8, (prec + rec))
-    return dict(acc=acc, prec=prec, rec=rec, f1=f1)
+def predict(model: nn.Module, loader: DataLoader, device: torch.device) -> tuple[np.ndarray, np.ndarray, float]:
+    model.eval(); probabilities = []; labels = []; total_loss = 0.0
+    criterion = nn.BCEWithLogitsLoss()
+    for features, target, frame_mask in loader:
+        features = features.to(device).float(); target_float = target.to(device).float()
+        logits = model(features, mask_t=frame_mask.to(device).float())
+        total_loss += float(criterion(logits, target_float).item())
+        probabilities.append(torch.sigmoid(logits).cpu().numpy()); labels.append(target.numpy())
+    return np.concatenate(probabilities), np.concatenate(labels).astype(np.int64), total_loss / max(1, len(loader))
 
-@torch.no_grad()
-def best_threshold_from_probs(p: torch.Tensor, y: torch.Tensor):
-    """
-    Exhaustive sweep on probs already computed on val set.
-    p: (N,) torch float CPU; y: (N,) torch long CPU
-    """
-    best_t, best_f1 = 0.5, -1.0
-    p_np = p.numpy(); y_np = y.numpy()
-    for t in np.linspace(0.05, 0.95, 19):
-        pred = (p_np >= t).astype(np.int64)
-        tp = ((pred == 1) & (y_np == 1)).sum()
-        fp = ((pred == 1) & (y_np == 0)).sum()
-        fn = ((pred == 0) & (y_np == 1)).sum()
-        prec = tp / max(1, tp + fp)
-        rec  = tp / max(1, tp + fn)
-        f1   = (2*prec*rec) / max(1e-8, (prec + rec))
-        if f1 > best_f1:
-            best_f1 = f1
-            best_t = float(t)
-    return best_t, best_f1
 
-sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
-    optim, mode="max", factor=0.5, patience=3, min_lr=1e-6
-)
+def run_trial(
+    trial: Trial, data_root: Path, config: dict[str, Any], seed: int, device: torch.device,
+) -> tuple[dict[str, Any], dict[str, torch.Tensor], np.ndarray, np.ndarray]:
+    seed_everything(seed)
+    train_loader, val_loader, train_set, _ = _loaders(data_root, trial, config, seed, device)
+    model = PoseGRUAttnClassifier(
+        k=17, f=6, hid=trial.hidden_size, mlp=trial.mlp_size, dropout=trial.dropout,
+    ).to(device)
+    labels = np.asarray([label for _, label in train_set.items], dtype=np.int64)
+    positive = int((labels == 1).sum()); negative = int((labels == 0).sum())
+    criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([negative / max(1, positive)], device=device))
+    optimizer = torch.optim.Adam(model.parameters(), lr=trial.learning_rate, weight_decay=float(config["weight_decay"]))
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=3, min_lr=1e-6)
+    best_key = (-float("inf"), -float("inf"), -float("inf")); best_state = None
+    best_probs = np.empty(0); best_labels = np.empty(0, dtype=np.int64); patience = 0; best_epoch = 0
+    for epoch in range(1, int(config["max_epochs"]) + 1):
+        model.train()
+        for features, target, frame_mask in train_loader:
+            features = features.to(device).float(); target = target.to(device).float()
+            optimizer.zero_grad(set_to_none=True)
+            logits = model(features, mask_t=frame_mask.to(device).float())
+            loss = criterion(logits, target); loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), float(config["gradient_norm"]))
+            optimizer.step()
+        probabilities, y_true, val_loss = predict(model, val_loader, device)
+        metrics = classification_metrics(y_true, probabilities, 0.5)
+        key = (float(metrics["pr_auc"]), float(metrics["f1"]), float(metrics["recall"]))
+        scheduler.step(key[0])
+        if key > best_key:
+            best_key = key; best_epoch = epoch; patience = 0
+            best_state = {name: tensor.detach().cpu().clone() for name, tensor in model.state_dict().items()}
+            best_probs = probabilities.copy(); best_labels = y_true.copy(); best_val_loss = val_loss
+        else:
+            patience += 1
+            if patience >= int(config["early_stopping_patience"]):
+                break
+    assert best_state is not None
+    best_metrics = classification_metrics(best_labels, best_probs, 0.5)
+    result = {
+        **trial.__dict__, "seed": seed, "best_epoch": best_epoch,
+        "epochs_ran": epoch, "validation_loss": best_val_loss,
+        **{f"validation_{key}": value for key, value in best_metrics.items()},
+    }
+    return result, best_state, best_probs, best_labels
 
-# -------------- Train loop --------------
-best_f1 = -1.0
-for epoch in range(1, EPOCHS + 1):
-    t0 = time.time()
 
-    # ---- Train ----
-    model.train()
-    train_loss = 0.0
-    for X, y, mask_t in train_loader:
-        X = X.to(DEVICE).float()                 # (B,T,K,F)
-        y = y.to(DEVICE).float()                 # (B,)
-        mask_t = mask_t.to(DEVICE).float()       # (B,T)
+def _trial_key(result: dict[str, Any]) -> tuple[float, float, float]:
+    return (
+        float(result["validation_pr_auc"]),
+        float(result["validation_f1"]),
+        float(result["validation_recall"]),
+    )
 
-        optim.zero_grad(set_to_none=True)
-        logits = model(X, mask_t=mask_t)         # (B,)
-        loss = criterion(logits, y)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optim.step()
-        train_loss += loss.item()
-    train_loss /= max(1, len(train_loader))
 
-    # ---- Val ----
-    model.eval()
-    val_loss = 0.0
-    all_logits, all_y = [], []
-    with torch.no_grad():
-        for X, y, mask_t in val_loader:
-            X = X.to(DEVICE).float()
-            y = y.to(DEVICE).float()
-            mask_t = mask_t.to(DEVICE).float()
-            logits = model(X, mask_t=mask_t)     # (B,)
-            loss = criterion(logits, y)
-            val_loss += loss.item()
-            all_logits.append(logits)
-            all_y.append(y)
-    val_loss /= max(1, len(val_loader))
+def _stage1_trials(config: dict[str, Any]) -> list[Trial]:
+    stage = config["stage1"]
+    values = itertools.product(stage["kp_conf_threshold"], stage["min_kps"])
+    return [Trial(1, f"stage1_{index:02d}", float(conf), int(min_kps), int(stage["hidden_size"]), int(stage["mlp_size"]), float(stage["dropout"]), float(stage["learning_rate"])) for index, (conf, min_kps) in enumerate(values, 1)]
 
-    if all_logits:
-        logits_cat = torch.cat(all_logits, dim=0)            # (N,)
-        probs_cpu  = torch.sigmoid(logits_cat).cpu()         # (N,)
-        y_cpu      = torch.cat(all_y, dim=0).long().cpu()    # (N,)
-        # metrics @0.50
-        m_fixed = metrics_from_probs(probs_cpu, y_cpu, thr=0.50)
-        # tuned threshold
-        best_t, best_f1_epoch = best_threshold_from_probs(probs_cpu, y_cpu)
-        m_tuned = metrics_from_probs(probs_cpu, y_cpu, thr=best_t)
+
+def _stage2_trials(config: dict[str, Any], feature_trial: Trial) -> list[Trial]:
+    stage = config["stage2"]
+    values = itertools.product(stage["hidden_size"], stage["mlp_size"], stage["dropout"], stage["learning_rate"])
+    return [Trial(2, f"stage2_{index:02d}", feature_trial.kp_conf_threshold, feature_trial.min_kps, int(hidden), int(mlp), float(dropout), float(lr)) for index, (hidden, mlp, dropout, lr) in enumerate(values, 1)]
+
+
+def _provenance(data_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    run_path = data_root / "run_manifest.json"
+    if not run_path.is_file():
+        raise RuntimeError(f"pose run manifest not found: {run_path}")
+    run = json.loads(run_path.read_text(encoding="utf-8")); model = run.get("model", {})
+    if run.get("status") != "complete" or model.get("estimator") != "macchiato-v9-yolo26n-pose":
+        raise RuntimeError("training requires one completed macchiato-v9 pose run")
+    if run.get("manifest_rows_selected") != 1320 or run.get("completed", 0) + run.get("skipped", 0) != 1320:
+        raise RuntimeError("training requires all 1,320 clean v9 pose artifacts")
+    for key in ("checkpoint_sha256", "pose_schema_version", "manifest_sha256", "split_config_sha256"):
+        if model.get(key) in (None, ""):
+            raise RuntimeError(f"pose run manifest is missing provenance: {key}")
+    estimator = {
+        "name": model.get("estimator", run.get("estimator")),
+        "checkpoint_sha256": model.get("checkpoint_sha256"),
+        "pose_schema_version": model.get("pose_schema_version"),
+    }
+    data = {
+        "manifest_sha256": model.get("manifest_sha256"),
+        "split_config_sha256": model.get("split_config_sha256"),
+    }
+    return estimator, data
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-root", required=True)
+    parser.add_argument("--config", default="configs/gru_v9.yaml")
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--search", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
+    args = parser.parse_args()
+    data_root = Path(args.data_root); output_dir = Path(args.output_dir); output_dir.mkdir(parents=True, exist_ok=True)
+    config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    if (data_root / "test").resolve() == (data_root / "train").resolve() or (data_root / "test").resolve() == (data_root / "val").resolve():
+        raise RuntimeError("test split aliases a training split")
+    device = resolve_device(args.device)
+    estimator, data = _provenance(data_root)
+
+    if args.search:
+        stage1 = _stage1_trials(config)
     else:
-        m_fixed = dict(acc=0, prec=0, rec=0, f1=0)
-        m_tuned = dict(acc=0, prec=0, rec=0, f1=0)
-        best_t, best_f1_epoch = 0.5, 0.0
+        defaults = config["feature_defaults"]; base = config["stage1"]
+        stage1 = [Trial(1, "baseline", float(defaults["kp_conf_threshold"]), int(defaults["min_kps"]), int(base["hidden_size"]), int(base["mlp_size"]), float(base["dropout"]), float(base["learning_rate"]))]
+    results: list[dict[str, Any]] = []; states: dict[str, tuple[dict[str, torch.Tensor], np.ndarray, np.ndarray, Trial]] = {}
+    for trial in stage1:
+        result, state, probabilities, labels = run_trial(trial, data_root, config, args.seed, device)
+        results.append(result); states[trial.trial_id] = (state, probabilities, labels, trial)
+        print(trial.trial_id, _trial_key(result))
+    best_stage1_result = max((row for row in results if row["stage"] == 1), key=_trial_key)
+    best_feature_trial = states[best_stage1_result["trial_id"]][3]
 
-    # LR schedule on tuned F1
-    sched.step(m_tuned["f1"])
+    if args.search:
+        for trial in _stage2_trials(config, best_feature_trial):
+            result, state, probabilities, labels = run_trial(trial, data_root, config, args.seed, device)
+            results.append(result); states[trial.trial_id] = (state, probabilities, labels, trial)
+            print(trial.trial_id, _trial_key(result))
+        candidates = [row for row in results if row["stage"] == 2]
+    else:
+        candidates = results
+    best_result = max(candidates, key=_trial_key)
+    best_state, probabilities, labels, best_trial = states[best_result["trial_id"]]
+    threshold, threshold_metrics = best_f1_threshold(labels, probabilities)
+    bundle = {
+        "format_version": 1,
+        "model_state": best_state,
+        "model_config": {"k": 17, "f": 6, "hidden_size": best_trial.hidden_size, "mlp_size": best_trial.mlp_size, "dropout": best_trial.dropout},
+        "feature_config": {"sequence_length": int(config["sequence_length"]), "kp_conf_threshold": best_trial.kp_conf_threshold, "min_kps": best_trial.min_kps, "ema": float(config["feature_defaults"].get("ema", 0.0))},
+        "decision_threshold": threshold,
+        "estimator": estimator,
+        "data": data,
+        "training": {"seed": args.seed, "optimizer": "Adam", "learning_rate": best_trial.learning_rate, "weight_decay": float(config["weight_decay"]), "epoch": int(best_result["best_epoch"]), "trial_id": best_trial.trial_id},
+        "validation_metrics": {**classification_metrics(labels, probabilities, threshold), "decision_threshold": threshold},
+    }
+    torch.save(bundle, output_dir / "best.pt")
+    fields = list(results[0].keys())
+    with (output_dir / "search_results.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields); writer.writeheader(); writer.writerows(results)
+    validation = {"selected_trial": best_result, "decision_threshold": threshold, "metrics": threshold_metrics}
+    (output_dir / "validation_metrics.json").write_text(json.dumps(validation, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"saved validation-selected bundle to {output_dir / 'best.pt'}")
 
-    dt = round(time.time() - t0, 1)
-    print(f"Epoch {epoch:02d}/{EPOCHS} | "
-          f"Train {train_loss:.4f} | Val {val_loss:.4f} | "
-          f"@0.50 acc {m_fixed['acc']:.3f} prec {m_fixed['prec']:.3f} rec {m_fixed['rec']:.3f} f1 {m_fixed['f1']:.3f} | "
-          f"@{best_t:.2f} acc {m_tuned['acc']:.3f} prec {m_tuned['prec']:.3f} rec {m_tuned['rec']:.3f} f1 {m_tuned['f1']:.3f} | "
-          f"{dt}s")
 
-    if m_tuned["f1"] > best_f1:
-        best_f1 = m_tuned["f1"]
-        torch.save(model.state_dict(), SAVE_PATH)
-        print(f"  ↳ improved; saved to {SAVE_PATH}")
-        print(f"[thresh] best_t={best_t:.2f}  best_f1={best_f1:.3f}")
+if __name__ == "__main__":
+    main()

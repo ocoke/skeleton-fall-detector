@@ -1,402 +1,257 @@
 #!/usr/bin/env python3
-"""
-Evaluate GRU pose classifiers on a pose_run-style folder (pos/neg/*.pose.npz).
+"""Evaluate a GRU bundle on one explicit fixed split."""
 
-Supports:
-  - v6 model/dataset (current code)
-  - original model/dataset (simpler mask, no quality bias)
-
-Reports accuracy/precision/recall/F1, ROC-AUC, PR-AUC, MCC, and inference timing.
-"""
+from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
 
-ROOT = Path(__file__).resolve().parents[2]
-import sys
-sys.path.append(str(ROOT))
-sys.path.append(str(ROOT / "src"))
-
-from src.model.helpers import build_sequence_features
+from src.model.dataset import PoseSequenceDataset
+from src.model.model import PoseGRUAttnClassifier
 
 
-class PoseGRUAttnClassifierOriginal(nn.Module):
-    """
-    Frame encoder: flatten (K*F) -> MLP -> 128
-    Temporal encoder: GRU(128 -> H)
-    Mask-aware attention pooling over time -> logits
-    """
-    def __init__(self, k: int, f: int, hid: int = 128, mlp: int = 128, dropout: float = 0.10):
-        super().__init__()
-        self.kf = k * f
-        self.mlp = nn.Sequential(
-            nn.Linear(self.kf, mlp),
-            nn.ReLU(inplace=True),
-            nn.Dropout(dropout),
-            nn.Linear(mlp, 128),
-            nn.ReLU(inplace=True),
-        )
-        self.gru = nn.GRU(input_size=128, hidden_size=hid, num_layers=1, batch_first=True)
-        self.att = nn.Sequential(
-            nn.Linear(hid, hid // 2),
-            nn.Tanh(),
-            nn.Linear(hid // 2, 1)
-        )
-        self.head = nn.Linear(hid, 1)
-
-    def forward(self, X: torch.Tensor, mask_t: Optional[torch.Tensor] = None):
-        B, T, K_, F_ = X.shape
-        x = X.view(B, T, K_ * F_)
-        x = self.mlp(x)
-        h, _ = self.gru(x)
-
-        if mask_t is not None:
-            mask_t = mask_t.to(h.device).float()
-            a = self.att(h).squeeze(-1)
-            a_masked = a.masked_fill(mask_t <= 0, -1e9)
-            w = torch.softmax(a_masked, dim=1)
-
-            all_zero = (mask_t.sum(dim=1, keepdim=True) == 0)
-            if all_zero.any():
-                w_fallback = torch.softmax(a, dim=1)
-                w = torch.where(all_zero, w_fallback, w)
-
-            pooled = torch.sum(h * w.unsqueeze(-1), dim=1)
-        else:
-            pooled = h.mean(dim=1)
-
-        logit = self.head(pooled).squeeze(-1)
-        return logit
+def _torch_load(path: Path, device: torch.device) -> Any:
+    try:
+        return torch.load(path, map_location=device, weights_only=False)
+    except TypeError:  # older Torch
+        return torch.load(path, map_location=device)
 
 
-class PoseSequenceDatasetOriginal(torch.utils.data.Dataset):
-    """
-    Original dataset: mask_t based only on kp_conf threshold and present flag.
-    """
-    def __init__(self,
-                 root: str,
-                 T: int = 24,
-                 include_unsure: bool = False,
-                 min_kps: int = 6,
-                 ema: float = 0.0,
-                 conf_thresh: float = 0.30):
-        super().__init__()
-        self.root = Path(root)
-        self.T = int(T)
-        self.include_unsure = include_unsure
-        self.min_kps = int(min_kps)
-        self.ema = float(ema)
-        self.conf_thresh = float(conf_thresh)
-
-        self.items = []
-        for lbl, y in [("pos", 1), ("neg", 0), ("unsure", -1)]:
-            d = self.root / lbl
-            if not d.is_dir():
-                continue
-            for f in sorted(d.glob("*.pose.npz")):
-                if y == -1 and not include_unsure:
-                    continue
-                self.items.append((str(f), y))
-        if len(self.items) == 0:
-            raise RuntimeError(f"No .pose.npz found under {self.root}")
-
-    def __len__(self):
-        return len(self.items)
-
-    def _fix_length(self, arr: np.ndarray) -> np.ndarray:
-        t = arr.shape[0]
-        if t == self.T:
-            return arr
-        if t > self.T:
-            s = (t - self.T) // 2
-            return arr[s:s+self.T]
-        pad_shape = (self.T - t,) + arr.shape[1:]
-        pad = np.zeros(pad_shape, dtype=arr.dtype)
-        return np.concatenate([arr, pad], axis=0)
-
-    def __getitem__(self, idx):
-        path, y = self.items[idx]
-        Z = np.load(path)
-        xy_240 = Z["xy_240"].astype(np.float32)
-        kp_conf = Z["kp_conf"].astype(np.float32)
-        present = Z["present"].astype(np.uint8)
-
-        frame_ok = (kp_conf >= self.conf_thresh).sum(axis=1) >= self.min_kps
-        frame_ok = frame_ok & (present > 0)
-
-        X, _ = build_sequence_features(xy_240, kp_conf, present, ema=self.ema, conf_thresh=self.conf_thresh)
-        mask_t = frame_ok.astype(np.float32)
-
-        X = self._fix_length(X)
-        mask_t = self._fix_length(mask_t)
-
-        X = torch.from_numpy(X)
-        y = torch.tensor(1 if y == 1 else 0, dtype=torch.long)
-        mask_t = torch.from_numpy(mask_t)
-        return X, y, mask_t
+def load_checkpoint(path: Path, device: torch.device) -> tuple[dict[str, Any], dict[str, torch.Tensor], bool]:
+    value = _torch_load(path, device)
+    if isinstance(value, dict) and "format_version" in value and "model_state" in value:
+        return value, value["model_state"], True
+    if isinstance(value, dict):
+        for key in ("state_dict", "model_state_dict", "model"):
+            if isinstance(value.get(key), dict):
+                return {}, value[key], False
+    if not isinstance(value, dict):
+        raise ValueError("checkpoint does not contain a state dictionary")
+    return {}, value, False
 
 
-def load_checkpoint(path: Path, device: torch.device) -> Dict[str, torch.Tensor]:
-    state = torch.load(str(path), map_location=device)
-    if isinstance(state, dict):
-        for k in ("state_dict", "model_state_dict", "model"):
-            if k in state and isinstance(state[k], dict):
-                return state[k]
-    return state
-
-
-def confusion_from_probs(probs: np.ndarray, y_true: np.ndarray, thr: float):
-    pred = (probs >= thr).astype(np.int64)
-    tp = int(((pred == 1) & (y_true == 1)).sum())
-    tn = int(((pred == 0) & (y_true == 0)).sum())
-    fp = int(((pred == 1) & (y_true == 0)).sum())
-    fn = int(((pred == 0) & (y_true == 1)).sum())
-    return tp, tn, fp, fn
-
-
-def metrics_from_confusion(tp: int, tn: int, fp: int, fn: int) -> Dict[str, float]:
-    acc = (tp + tn) / max(1, tp + tn + fp + fn)
-    prec = tp / max(1, tp + fp)
-    rec = tp / max(1, tp + fn)
-    f1 = (2 * prec * rec) / max(1e-8, (prec + rec))
-    tnr = tn / max(1, tn + fp)
-    bal_acc = 0.5 * (rec + tnr)
-    denom = math.sqrt(max(1e-12, (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)))
-    mcc = ((tp * tn) - (fp * fn)) / denom if denom > 0 else 0.0
-    return dict(acc=acc, prec=prec, rec=rec, f1=f1, bal_acc=bal_acc, mcc=mcc)
-
-
-def roc_auc(y_true: np.ndarray, probs: np.ndarray) -> float:
-    n_pos = int((y_true == 1).sum())
-    n_neg = int((y_true == 0).sum())
-    if n_pos == 0 or n_neg == 0:
-        return float("nan")
-    order = np.argsort(-probs)
-    y = y_true[order]
-    tp = np.cumsum(y == 1)
-    fp = np.cumsum(y == 0)
-    tpr = tp / n_pos
-    fpr = fp / n_neg
-    tpr = np.concatenate([[0.0], tpr, [1.0]])
-    fpr = np.concatenate([[0.0], fpr, [1.0]])
-    return float(np.trapz(tpr, fpr))
-
-
-def pr_auc(y_true: np.ndarray, probs: np.ndarray) -> float:
-    n_pos = int((y_true == 1).sum())
-    if n_pos == 0:
-        return float("nan")
-    order = np.argsort(-probs)
-    y = y_true[order]
-    tp = np.cumsum(y == 1)
-    fp = np.cumsum(y == 0)
-    precision = tp / np.maximum(1, (tp + fp))
-    recall = tp / n_pos
-    precision = np.concatenate([[1.0], precision])
-    recall = np.concatenate([[0.0], recall])
-    return float(np.sum((recall[1:] - recall[:-1]) * precision[1:]))
-
-
-def brier_score(y_true: np.ndarray, probs: np.ndarray) -> float:
-    return float(np.mean((probs - y_true) ** 2))
-
-
-def log_loss(y_true: np.ndarray, probs: np.ndarray) -> float:
-    p = np.clip(probs, 1e-6, 1.0 - 1e-6)
-    return float(-np.mean(y_true * np.log(p) + (1 - y_true) * np.log(1 - p)))
-
-
-def best_threshold_f1(y_true: np.ndarray, probs: np.ndarray) -> Tuple[float, float]:
-    best_t, best_f1 = 0.5, -1.0
-    for t in np.linspace(0.05, 0.95, 19):
-        tp, tn, fp, fn = confusion_from_probs(probs, y_true, float(t))
-        m = metrics_from_confusion(tp, tn, fp, fn)
-        if m["f1"] > best_f1:
-            best_f1 = m["f1"]
-            best_t = float(t)
-    return best_t, best_f1
-
-
-def summarize_times(ms: np.ndarray) -> Dict[str, float]:
-    if ms.size == 0:
-        return {"count": 0}
-    return {
-        "count": int(ms.size),
-        "mean": float(ms.mean()),
-        "min": float(ms.min()),
-        "max": float(ms.max()),
-        "p50": float(np.percentile(ms, 50)),
-        "p75": float(np.percentile(ms, 75)),
-        "p90": float(np.percentile(ms, 90)),
-        "p95": float(np.percentile(ms, 95)),
-        "p99": float(np.percentile(ms, 99)),
-        "p995": float(np.percentile(ms, 99.5)),
-    }
-
-
-def main():
-    ap = argparse.ArgumentParser("Evaluate GRU classifier on pose_run data")
-    ap.add_argument("--checkpoint", required=True, type=str)
-    ap.add_argument("--data-root", required=True, type=str)
-    ap.add_argument("--variant", choices=["v6", "original"], default="v6")
-    ap.add_argument("--device", default="cpu")
-    ap.add_argument("--batch-size", type=int, default=32)
-    ap.add_argument("--T", type=int, default=24, help="sequence length (3s at 8fps)")
-    ap.add_argument("--min-kps", type=int, default=6)
-    ap.add_argument("--ema", type=float, default=0.0)
-    ap.add_argument("--conf-thresh", type=float, default=0.30)
-    ap.add_argument("--include-unsure", action="store_true")
-    ap.add_argument("--warmup-batches", type=int, default=3)
-    ap.add_argument("--threshold", type=float, default=0.50)
-    ap.add_argument("--num-workers", type=int, default=0)
-    ap.add_argument("--limit", type=int, default=0, help="limit number of batches (0=all)")
-    ap.add_argument("--out", type=str, default="", help="output JSON path")
-    args = ap.parse_args()
-
-    device = torch.device(args.device)
-    ckpt = Path(args.checkpoint)
-    data_root = Path(args.data_root)
-    if not ckpt.is_file():
-        raise SystemExit(f"checkpoint not found: {ckpt}")
-    if not data_root.is_dir():
-        raise SystemExit(f"data_root not found: {data_root}")
-
-    if args.variant == "v6":
-        from src.model.model import PoseGRUAttnClassifier
-        from src.model.dataset import PoseSequenceDataset
-        ds = PoseSequenceDataset(
-            root=str(data_root),
-            T=args.T,
-            include_unsure=args.include_unsure,
-            min_kps=args.min_kps,
-            ema=args.ema,
-        )
-        X0, _, _ = ds[0]
-        K = X0.shape[1]
-        F_IN = X0.shape[2]
-        model = PoseGRUAttnClassifier(k=K, f=F_IN, hid=128, mlp=128, dropout=0.10).to(device)
-    else:
-        ds = PoseSequenceDatasetOriginal(
-            root=str(data_root),
-            T=args.T,
-            include_unsure=args.include_unsure,
-            min_kps=args.min_kps,
-            ema=args.ema,
-            conf_thresh=args.conf_thresh,
-        )
-        X0, _, _ = ds[0]
-        K = X0.shape[1]
-        F_IN = X0.shape[2]
-        model = PoseGRUAttnClassifierOriginal(k=K, f=F_IN, hid=128, mlp=128, dropout=0.10).to(device)
-
-    state = load_checkpoint(ckpt, device)
-    model.load_state_dict(state)
-    model.eval()
-
-    loader = torch.utils.data.DataLoader(
-        ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=(device.type == "cuda"),
+def confusion(y: np.ndarray, p: np.ndarray, threshold: float) -> tuple[int, int, int, int]:
+    prediction = p >= threshold
+    return (
+        int((prediction & (y == 1)).sum()), int((~prediction & (y == 0)).sum()),
+        int((prediction & (y == 0)).sum()), int((~prediction & (y == 1)).sum()),
     )
 
-    all_probs = []
-    all_y = []
-    batch_times = []
-    batch_sizes = []
 
-    with torch.no_grad():
-        for i, (X, y, mask_t) in enumerate(loader):
-            if args.limit and i >= args.limit:
-                break
+def roc_auc(y: np.ndarray, p: np.ndarray) -> float:
+    positive = int((y == 1).sum()); negative = int((y == 0).sum())
+    if not positive or not negative:
+        return float("nan")
+    order = np.argsort(-p, kind="stable"); ranked = y[order]
+    tpr = np.concatenate(([0.0], np.cumsum(ranked == 1) / positive, [1.0]))
+    fpr = np.concatenate(([0.0], np.cumsum(ranked == 0) / negative, [1.0]))
+    return float(np.sum(np.diff(fpr) * (tpr[:-1] + tpr[1:]) * 0.5))
 
-            X = X.to(device).float()
-            y = y.to(device).float()
-            mask_t = mask_t.to(device).float()
 
-            if i >= args.warmup_batches:
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                elif device.type == "mps":
-                    torch.mps.synchronize()
-                t0 = time.perf_counter()
-                logits = model(X, mask_t=mask_t)
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                elif device.type == "mps":
-                    torch.mps.synchronize()
-                t1 = time.perf_counter()
-                batch_times.append(t1 - t0)
-                batch_sizes.append(int(X.shape[0]))
-            else:
-                logits = model(X, mask_t=mask_t)
+def pr_auc(y: np.ndarray, p: np.ndarray) -> float:
+    positive = int((y == 1).sum())
+    if not positive:
+        return float("nan")
+    ranked = y[np.argsort(-p, kind="stable")]
+    tp = np.cumsum(ranked == 1); fp = np.cumsum(ranked == 0)
+    precision = tp / np.maximum(tp + fp, 1); recall = tp / positive
+    return float(np.sum(np.diff(np.concatenate(([0.0], recall))) * precision))
 
-            probs = torch.sigmoid(logits).detach().cpu().numpy()
-            all_probs.append(probs)
-            all_y.append(y.detach().cpu().numpy())
 
-    probs_np = np.concatenate(all_probs, axis=0)
-    y_np = np.concatenate(all_y, axis=0).astype(np.int64)
-
-    tp, tn, fp, fn = confusion_from_probs(probs_np, y_np, args.threshold)
-    metrics = metrics_from_confusion(tp, tn, fp, fn)
-    metrics.update({
+def metrics(y: np.ndarray, p: np.ndarray, threshold: float) -> dict[str, float | int]:
+    tp, tn, fp, fn = confusion(y, p, threshold)
+    precision = tp / max(1, tp + fp); recall = tp / max(1, tp + fn)
+    specificity = tn / max(1, tn + fp); total = max(1, len(y))
+    denominator = math.sqrt(max(1e-12, (tp + fp) * (tp + fn) * (tn + fp) * (tn + fn)))
+    clipped = np.clip(p, 1e-7, 1.0 - 1e-7)
+    return {
         "tp": tp, "tn": tn, "fp": fp, "fn": fn,
-        "roc_auc": roc_auc(y_np, probs_np),
-        "pr_auc": pr_auc(y_np, probs_np),
-        "brier": brier_score(y_np, probs_np),
-        "log_loss": log_loss(y_np, probs_np),
-    })
-
-    best_t, best_f1 = best_threshold_f1(y_np, probs_np)
-    tp_b, tn_b, fp_b, fn_b = confusion_from_probs(probs_np, y_np, best_t)
-    metrics_best = metrics_from_confusion(tp_b, tn_b, fp_b, fn_b)
-    metrics_best.update({"tp": tp_b, "tn": tn_b, "fp": fp_b, "fn": fn_b})
-
-    if batch_times:
-        per_sample_ms = []
-        for dt, bsz in zip(batch_times, batch_sizes):
-            per_sample_ms.extend([dt * 1000.0 / bsz] * bsz)
-        batch_ms = np.asarray(batch_times, dtype=np.float32) * 1000.0
-        sample_ms = np.asarray(per_sample_ms, dtype=np.float32)
-        timing = {
-            "batch_ms": summarize_times(batch_ms),
-            "sample_ms": summarize_times(sample_ms),
-            "samples_per_sec": float(sample_ms.size / (batch_ms.sum() / 1000.0)) if batch_ms.size else 0.0,
-        }
-    else:
-        timing = {"batch_ms": {"count": 0}, "sample_ms": {"count": 0}, "samples_per_sec": 0.0}
-
-    summary = {
-        "variant": args.variant,
-        "checkpoint": str(ckpt),
-        "data_root": str(data_root),
-        "device": str(device),
-        "T": int(args.T),
-        "batch_size": int(args.batch_size),
-        "num_samples": int(y_np.size),
-        "num_pos": int((y_np == 1).sum()),
-        "num_neg": int((y_np == 0).sum()),
-        "threshold": float(args.threshold),
-        "metrics": metrics,
-        "best_threshold": {"threshold": best_t, "metrics": metrics_best},
-        "timing": timing,
+        "accuracy": (tp + tn) / total,
+        "precision": precision, "fall_recall": recall,
+        "false_positive_rate": fp / max(1, fp + tn), "specificity": specificity,
+        "f1": 2 * precision * recall / max(1e-12, precision + recall),
+        "roc_auc": roc_auc(y, p), "pr_auc": pr_auc(y, p),
+        "mcc": (tp * tn - fp * fn) / denominator,
+        "brier_score": float(np.mean((p - y) ** 2)),
+        "log_loss": float(-np.mean(y * np.log(clipped) + (1 - y) * np.log(1 - clipped))),
     }
 
-    out_path = Path(args.out) if args.out else (data_root / f"eval_model_{args.variant}.json")
-    with open(out_path, "w") as f:
-        json.dump(summary, f, indent=2)
 
-    print(f"[OK] Wrote summary → {out_path}")
+def best_threshold(y: np.ndarray, p: np.ndarray) -> tuple[float, dict[str, float | int]]:
+    selected = 0.5; selected_metrics = metrics(y, p, selected)
+    for threshold in np.unique(np.concatenate(([0.0, 0.5, 1.0], p))):
+        candidate = metrics(y, p, float(threshold))
+        if (candidate["f1"], candidate["fall_recall"], -float(threshold)) > (selected_metrics["f1"], selected_metrics["fall_recall"], -selected):
+            selected, selected_metrics = float(threshold), candidate
+    return selected, selected_metrics
+
+
+def _decode_meta(value: Any) -> dict[str, Any]:
+    if isinstance(value, np.ndarray):
+        value = value.item()
+    if isinstance(value, (bytes, bytearray, np.bytes_)):
+        value = bytes(value).decode("utf-8")
+    parsed = json.loads(value)
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def item_metadata(items: list[tuple[str, int]], data_root: Path) -> list[dict[str, str]]:
+    result = []
+    for path_text, _ in items:
+        path = Path(path_text); session = ""; clip_id = path.name.removesuffix(".pose.npz")
+        with np.load(path, allow_pickle=False) as archive:
+            if "meta_json" in archive.files:
+                meta = _decode_meta(archive["meta_json"]); session = str(meta.get("session_id", ""))
+            if "model_json" in archive.files:
+                model = _decode_meta(archive["model_json"]); clip_id = str(model.get("clip_id", clip_id))
+        if not session:
+            raise ValueError(f"session_id missing from pose archive: {path}")
+        try:
+            portable = path.resolve().relative_to(data_root.resolve()).as_posix()
+        except ValueError:
+            portable = path.name
+        result.append({"path": portable, "clip_id": clip_id, "session_id": session})
+    return result
+
+
+def validate_bundle_provenance(bundle: dict[str, Any], data_root: Path) -> None:
+    run_path = data_root / "run_manifest.json"
+    if not run_path.is_file():
+        raise ValueError(f"pose run manifest not found: {run_path}")
+    run = json.loads(run_path.read_text(encoding="utf-8")); model = run.get("model", {})
+    estimator = bundle.get("estimator", {}); data = bundle.get("data", {})
+    comparisons = {
+        "estimator name": (estimator.get("name"), model.get("estimator")),
+        "pose checkpoint": (estimator.get("checkpoint_sha256"), model.get("checkpoint_sha256")),
+        "pose schema": (estimator.get("pose_schema_version"), model.get("pose_schema_version")),
+        "source manifest": (data.get("manifest_sha256"), model.get("manifest_sha256")),
+        "split config": (data.get("split_config_sha256"), model.get("split_config_sha256")),
+    }
+    for label, (checkpoint_value, run_value) in comparisons.items():
+        if checkpoint_value in (None, "") or checkpoint_value != run_value:
+            raise ValueError(f"checkpoint/data provenance mismatch for {label}")
+
+
+def bootstrap_by_session(
+    y: np.ndarray, p: np.ndarray, sessions: np.ndarray, threshold: float, iterations: int, seed: int,
+) -> dict[str, dict[str, float]]:
+    if iterations <= 0:
+        return {}
+    unique = np.unique(sessions)
+    if unique.size < 2:
+        raise ValueError("session bootstrap requires at least two sessions")
+    groups = {session: np.flatnonzero(sessions == session) for session in unique}
+    rng = np.random.default_rng(seed); samples: dict[str, list[float]] = {}
+    for _ in range(iterations):
+        chosen = rng.choice(unique, size=len(unique), replace=True)
+        indices = np.concatenate([groups[session] for session in chosen])
+        current = metrics(y[indices], p[indices], threshold)
+        for name, value in current.items():
+            if name not in ("tp", "tn", "fp", "fn") and np.isfinite(value):
+                samples.setdefault(name, []).append(float(value))
+    return {
+        name: {"low": float(np.percentile(values, 2.5)), "high": float(np.percentile(values, 97.5))}
+        for name, values in sorted(samples.items()) if values
+    }
+
+
+def timing_summary(values: list[float]) -> dict[str, float | int]:
+    if not values:
+        return {"count": 0}
+    array = np.asarray(values) * 1000.0
+    return {"count": len(values), "mean_ms": float(array.mean()), "p50_ms": float(np.percentile(array, 50)), "p95_ms": float(np.percentile(array, 95))}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--data-root", required=True)
+    parser.add_argument("--split", choices=("val", "test"), required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--predictions-out")
+    parser.add_argument("--bootstrap-sessions", type=int, default=10_000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto")
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--warmup-batches", type=int, default=3)
+    parser.add_argument("--fit-threshold", action="store_true")
+    parser.add_argument("--threshold", type=float, default=None, help="legacy validation-only override")
+    parser.add_argument("--T", type=int, default=24, help="legacy bare-checkpoint sequence length")
+    parser.add_argument("--min-kps", type=int, default=6, help="legacy bare-checkpoint feature setting")
+    parser.add_argument("--conf-thresh", type=float, default=0.30, help="legacy bare-checkpoint feature setting")
+    parser.add_argument("--ema", type=float, default=0.0, help="legacy bare-checkpoint feature setting")
+    args = parser.parse_args()
+    if args.split == "test" and (args.fit_threshold or args.threshold is not None):
+        parser.error("test evaluation must use the checkpoint's frozen threshold")
+
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "mps" if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+    bundle, state, is_bundle = load_checkpoint(Path(args.checkpoint), device)
+    if args.split == "test" and (not is_bundle or "decision_threshold" not in bundle):
+        parser.error("test evaluation requires a self-describing bundle with a frozen threshold")
+    if is_bundle:
+        validate_bundle_provenance(bundle, Path(args.data_root))
+    model_config = bundle.get("model_config", {"k": 17, "f": 6, "hidden_size": 128, "mlp_size": 128, "dropout": 0.10})
+    feature_config = bundle.get("feature_config", {"sequence_length": args.T, "kp_conf_threshold": args.conf_thresh, "min_kps": args.min_kps, "ema": args.ema})
+    dataset = PoseSequenceDataset(
+        args.data_root, split=args.split, T=int(feature_config["sequence_length"]),
+        conf_thresh=float(feature_config["kp_conf_threshold"]), min_kps=int(feature_config["min_kps"]),
+        ema=float(feature_config.get("ema", 0.0)),
+    )
+    model = PoseGRUAttnClassifier(
+        k=int(model_config["k"]), f=int(model_config["f"]), hid=int(model_config["hidden_size"]),
+        mlp=int(model_config["mlp_size"]), dropout=float(model_config["dropout"]),
+    ).to(device)
+    model.load_state_dict(state); model.eval()
+    loader = torch.utils.data.DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=device.type == "cuda")
+    probabilities = []; labels = []; batch_seconds = []; sample_seconds = []
+    with torch.no_grad():
+        for index, (features, target, frame_mask) in enumerate(loader):
+            features = features.to(device).float(); frame_mask = frame_mask.to(device).float()
+            if device.type == "cuda": torch.cuda.synchronize()
+            elif device.type == "mps": torch.mps.synchronize()
+            started = time.perf_counter(); logits = model(features, mask_t=frame_mask)
+            if device.type == "cuda": torch.cuda.synchronize()
+            elif device.type == "mps": torch.mps.synchronize()
+            elapsed = time.perf_counter() - started
+            if index >= args.warmup_batches:
+                batch_seconds.append(elapsed); sample_seconds.extend([elapsed / len(features)] * len(features))
+            probabilities.append(torch.sigmoid(logits).cpu().numpy()); labels.append(target.numpy())
+    p = np.concatenate(probabilities); y = np.concatenate(labels).astype(np.int64)
+    metadata = item_metadata(dataset.items, Path(args.data_root)); sessions = np.asarray([item["session_id"] for item in metadata])
+    threshold = float(bundle.get("decision_threshold", 0.5)) if args.threshold is None else args.threshold
+    if args.fit_threshold:
+        threshold, _ = best_threshold(y, p)
+    result_metrics = metrics(y, p, threshold)
+    summary = {
+        "schema_version": 1, "split": args.split, "checkpoint": Path(args.checkpoint).as_posix(),
+        "checkpoint_format": "bundle" if is_bundle else "legacy_state_dict",
+        "decision_threshold": threshold, "threshold_source": "validation_fit" if args.fit_threshold else "checkpoint" if is_bundle else "legacy_default_or_override",
+        "num_samples": len(y), "num_sessions": len(np.unique(sessions)), "metrics": result_metrics,
+        "session_bootstrap_95": bootstrap_by_session(y, p, sessions, threshold, args.bootstrap_sessions, args.seed),
+        "timing": {"batch": timing_summary(batch_seconds), "clip": timing_summary(sample_seconds)},
+        "model_config": model_config, "feature_config": feature_config,
+    }
+    out_path = Path(args.out); out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.predictions_out:
+        prediction_path = Path(args.predictions_out); prediction_path.parent.mkdir(parents=True, exist_ok=True)
+        with prediction_path.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=("clip_id", "session_id", "label", "probability", "prediction", "source_path")); writer.writeheader()
+            for item, label, probability in zip(metadata, y, p):
+                writer.writerow({"clip_id": item["clip_id"], "session_id": item["session_id"], "label": int(label), "probability": float(probability), "prediction": int(probability >= threshold), "source_path": item["path"]})
+    print(f"wrote {args.split} evaluation to {out_path}")
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@ from pathlib import Path
 import numpy as np
 import cv2
 import torch
-from torch.utils.data import DataLoader, Subset
 
 # Make repo root importable (src/preview/example.py -> add src/)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -57,57 +56,6 @@ def draw_prob_bar(canvas: np.ndarray, prob: float, thr: float):
     tx = 10 + int(max(0, min(maxw, thr * maxw)))
     cv2.line(canvas, (tx, bar_y1-4), (tx, bar_y2+4), (60,180,255), 2)
 
-# ---------- metrics & calibration ----------
-
-@torch.no_grad()
-def metrics_at_threshold(p: np.ndarray, y: np.ndarray, t: float):
-    pred = (p >= t).astype(np.int64)
-    tp = int(((pred == 1) & (y == 1)).sum())
-    tn = int(((pred == 0) & (y == 0)).sum())
-    fp = int(((pred == 1) & (y == 0)).sum())
-    fn = int(((pred == 0) & (y == 1)).sum())
-    acc  = (tp + tn) / max(1, tp + tn + fp + fn)
-    prec = tp / max(1, tp + fp)
-    rec  = tp / max(1, tp + fn)
-    f1   = (2*prec*rec) / max(1e-8, (prec + rec))
-    return dict(acc=acc, prec=prec, rec=rec, f1=f1)
-
-@torch.no_grad()
-def find_best_threshold(loader, model, device):
-    model.eval()
-    all_p, all_y = [], []
-    for X, y, mask_t in loader:
-        X = X.to(device).float()
-        mask_t = mask_t.to(device).float()
-        p = torch.sigmoid(model(X, mask_t=mask_t).squeeze(-1))
-        all_p.append(p.cpu()); all_y.append(y)
-    all_p = torch.cat(all_p).numpy()
-    all_y = torch.cat(all_y).numpy()
-
-    best_t, best_f1 = 0.5, -1
-    for t in np.linspace(0.05, 0.95, 19):
-        m = metrics_at_threshold(all_p, all_y, t)
-        if m["f1"] > best_f1:
-            best_f1, best_t = m["f1"], float(t)
-    return best_t, best_f1, all_p, all_y
-
-def build_split(ds, train_frac=0.8, seed=2025):
-    items = ds.items
-    labels_np = np.array([1 if y == 1 else 0 for _, y in items], dtype=np.int64)
-    pos_idx = np.where(labels_np == 1)[0].tolist()
-    neg_idx = np.where(labels_np == 0)[0].tolist()
-    rng = np.random.RandomState(seed)
-    rng.shuffle(pos_idx); rng.shuffle(neg_idx)
-    def take_split(idxs, frac):
-        n = len(idxs); n_tr = int(round(n * frac))
-        return idxs[:n_tr], idxs[n_tr:]
-    pos_tr, pos_va = take_split(pos_idx, train_frac)
-    neg_tr, neg_va = take_split(neg_idx, train_frac)
-    train_indices = pos_tr + neg_tr
-    val_indices   = pos_va + neg_va
-    rng.shuffle(train_indices); rng.shuffle(val_indices)
-    return train_indices, val_indices
-
 @torch.no_grad()
 def predict_one_clip(model, device, X, mask_t):
     p = torch.sigmoid(model(X.to(device).float(), mask_t=mask_t.to(device).float()).squeeze(-1))
@@ -117,19 +65,17 @@ def predict_one_clip(model, device, X, mask_t):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="./buildsrun_2", type=str)
+    ap.add_argument("--data-root", "--data", dest="data", required=True, type=str)
+    ap.add_argument("--split", choices=["val", "test"], default="val")
     ap.add_argument("--ckpt", required=True, type=str)
     ap.add_argument("--T", type=int, default=24)
     ap.add_argument("--seed", type=int, default=2025)
-    ap.add_argument("--train-frac", type=float, default=0.8)
-    ap.add_argument("--batch-size", type=int, default=64)
-    ap.add_argument("--num-workers", type=int, default=(0 if sys.platform == "darwin" else 2))
     ap.add_argument("--fps", type=int, default=8)
     ap.add_argument("--scale", type=int, default=3)
     ap.add_argument("--heatmap-thresh", type=float, default=0.30)
     ap.add_argument("--device", choices=["auto","cpu","cuda","mps"], default="auto")
     ap.add_argument("--n-samples", type=int, default=10, help="max clips to preview from val split")
-    ap.add_argument("--thresh", type=float, default=-1.0, help="-1 uses best_t; otherwise fixed threshold")
+    ap.add_argument("--thresh", type=float, default=-1.0, help="-1 uses the checkpoint's frozen threshold")
     args = ap.parse_args()
 
     # device
@@ -148,30 +94,35 @@ def main():
     random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
     if torch.cuda.is_available(): torch.cuda.manual_seed_all(args.seed)
 
-    # dataset + split
-    ds = PoseSequenceDataset(root=args.data, T=args.T, include_unsure=False, min_kps=6, ema=0.0)
-    train_idx, val_idx = build_split(ds, train_frac=args.train_frac, seed=args.seed)
-    val_ds = Subset(ds, val_idx)
-    pin = True if device.type == "cuda" else False
-
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False,
-                            num_workers=args.num_workers, pin_memory=pin)
-
-    # model
-    X0, _, _ = ds[0]
-    K = X0.shape[1]; F_IN = X0.shape[2]
-    model = PoseGRUAttnClassifier(k=K, f=F_IN, hid=128, mlp=128).to(device)
-    state = torch.load(args.ckpt, map_location=device)
+    # The bundle owns model, feature, and threshold configuration. Bare state
+    # dictionaries remain readable for legacy previews only.
+    try:
+        loaded = torch.load(args.ckpt, map_location=device, weights_only=False)
+    except TypeError:
+        loaded = torch.load(args.ckpt, map_location=device)
+    is_bundle = isinstance(loaded, dict) and "model_state" in loaded and "model_config" in loaded
+    model_config = loaded["model_config"] if is_bundle else {"k": 17, "f": 6, "hidden_size": 128, "mlp_size": 128, "dropout": 0.10}
+    feature_config = loaded["feature_config"] if is_bundle else {"sequence_length": args.T, "kp_conf_threshold": 0.30, "min_kps": 6, "ema": 0.0}
+    state = loaded["model_state"] if is_bundle else loaded
+    ds = PoseSequenceDataset(
+        root=args.data, split=args.split, T=int(feature_config["sequence_length"]),
+        min_kps=int(feature_config["min_kps"]), ema=float(feature_config.get("ema", 0.0)),
+        conf_thresh=float(feature_config["kp_conf_threshold"]),
+    )
+    model = PoseGRUAttnClassifier(
+        k=int(model_config["k"]), f=int(model_config["f"]),
+        hid=int(model_config["hidden_size"]), mlp=int(model_config["mlp_size"]),
+        dropout=float(model_config["dropout"]),
+    ).to(device)
     model.load_state_dict(state)
     model.eval()
     print(f"[info] Loaded weights from {args.ckpt}")
 
-    # calibrate threshold
-    best_t, best_f1, val_p, val_y = find_best_threshold(val_loader, model, device)
-    print(f"[calib] best_t={best_t:.2f}  best_f1={best_f1:.3f}")
+    best_t = float(loaded.get("decision_threshold", 0.5)) if is_bundle else 0.5
+    print(f"[threshold] frozen={best_t:.4f}")
 
     # choose order of clips to show
-    show_order = list(range(len(val_idx)))
+    show_order = list(range(len(ds)))
     random.shuffle(show_order)
     if args.n_samples > 0:
         show_order = show_order[:min(args.n_samples, len(show_order))]
@@ -188,7 +139,7 @@ def main():
 
     i_clip = 0
     while 0 <= i_clip < len(show_order):
-        ds_idx = val_idx[show_order[i_clip]]
+        ds_idx = show_order[i_clip]
         path, y_label = ds.items[ds_idx]
 
         # load raw arrays for drawing

@@ -39,6 +39,7 @@ import os
 import json
 import argparse
 import time
+import hashlib
 import math
 from pathlib import Path
 from typing import Tuple, Optional, List
@@ -594,6 +595,31 @@ def gather_clips(clips_root: Path) -> List[Tuple[str, Path, Optional[Path]]]:
             all_files += [(lbl, f, scene_dir) for f in files]
     return all_files
 
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def gather_manifest(manifest_path: Path, data_root: Path):
+    payload = manifest_path.read_bytes()
+    rows = []
+    for line_number, line in enumerate(payload.splitlines(), 1):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("schema_version") != 1 or row.get("split") not in ("train", "val", "test"):
+            raise ValueError(f"invalid manifest row {line_number}")
+        source = data_root / row["source_path"]
+        if sha256_file(source) != row["source_sha256"]:
+            raise ValueError(f"source hash mismatch: {row['clip_id']}")
+        scene_dir = source.parent.parent if source.parent.name.startswith("clips_") else None
+        rows.append((row["label_name"], source, scene_dir, row["split"], row["clip_id"], row))
+    return rows, hashlib.sha256(payload).hexdigest()
+
 # -------------------------- Core Processing -------------------------- #
 
 def decode_batch(logits: torch.Tensor, use_soft: bool, beta: float):
@@ -662,13 +688,29 @@ def process_clip(npz_path: Path,
                  save_video: bool = False,
                  vis_mask: bool = False,
                  fps_default: int = 8,
-                 overwrite: bool = False) -> bool:
+                 overwrite: bool = False,
+                 output_stem: Optional[str] = None,
+                 model_info_extra: Optional[dict] = None) -> bool:
     """Returns True if processed (or already exists and skipped)."""
-    stem = npz_path.stem
+    stem = output_stem or npz_path.stem
     out_label_dir = out_dir / label_name
     out_label_dir.mkdir(parents=True, exist_ok=True)
     pose_npz = out_label_dir / f"{stem}.pose.npz"
     if pose_npz.exists() and not overwrite:
+        if model_info_extra and model_info_extra.get("manifest_sha256"):
+            try:
+                with np.load(pose_npz, allow_pickle=False) as existing:
+                    raw = existing["model_json"].item()
+                if isinstance(raw, (bytes, bytearray, np.bytes_)):
+                    raw = bytes(raw).decode("utf-8")
+                existing_info = json.loads(raw)
+                keys = ("clip_id", "source_sha256", "checkpoint_sha256", "manifest_sha256")
+                if any(existing_info.get(key) != model_info_extra.get(key) for key in keys):
+                    raise RuntimeError(f"incompatible existing v6 artifact: {pose_npz}")
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(f"cannot validate existing v6 artifact: {pose_npz}") from exc
         return True
 
     with np.load(str(npz_path)) as Z:
@@ -919,6 +961,8 @@ def process_clip(npz_path: Path,
                   "decode":"softargmax" if use_soft else "argmax",
                   "beta":float(beta),"heatmap_thresh":float(heatmap_thresh),
                   "min_kps":int(min_kps),"med_window":int(med_window),"ema":float(ema)}
+    if model_info_extra:
+        model_info.update(model_info_extra)
     label_val = 1 if label_name=="pos" else (0 if label_name=="neg" else -1)
 
     out_payload = {
@@ -930,7 +974,7 @@ def process_clip(npz_path: Path,
         "present": present,           # (T,)
         "pad": np.array([lpad, tpad, rpad, bpad], dtype=np.int16),
         "label": np.int8(label_val),
-        "model_json": np.string_(json.dumps(model_info))
+        "model_json": np.bytes_(json.dumps(model_info))
     }
     if times is not None:
         out_payload["times"] = times.astype(np.float32)
@@ -948,8 +992,11 @@ def process_clip(npz_path: Path,
 def main():
     ap = argparse.ArgumentParser("Batch apply EdgePoseUNetV2 to labeled clips")
     ap.add_argument("--model", required=True, type=str)
-    ap.add_argument("--clips_root", default="./clips_labeled", type=str)
-    ap.add_argument("--out_dir", default="./builds/pose_run", type=str)
+    source = ap.add_mutually_exclusive_group(required=False)
+    source.add_argument("--manifest", type=str)
+    source.add_argument("--clips-root", "--clips_root", dest="clips_root", type=str)
+    ap.add_argument("--data-root", default=".", type=str)
+    ap.add_argument("--out-dir", "--out_dir", dest="out_dir", default="./builds/pose_run", type=str)
     ap.add_argument("--device", choices=["auto","cpu","cuda", "mps"], default="auto")
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--use-soft", action="store_true", help="Use soft-argmax decoding")
@@ -984,7 +1031,11 @@ def main():
 
     # Device
     if args.device == "auto":
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = torch.device(
+            "cuda" if torch.cuda.is_available()
+            else "mps" if torch.backends.mps.is_available()
+            else "cpu"
+        )
     else:
         device = torch.device(args.device)
     print(f"[INFO] device={device}")
@@ -1002,17 +1053,27 @@ def main():
         dummy = torch.zeros(1,3,240,240, dtype=torch.float32, device=device).contiguous(memory_format=torch.channels_last)
         _ = model(dummy)
 
-    clips_root = Path(args.clips_root)
+    clips_root = Path(args.clips_root or "./clips_labeled")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Enumerate clips (supports scene/<label> or flat <label>)
-    all_files = gather_clips(clips_root)
-    print(f"[INFO] Found {len(all_files)} labeled clips under {clips_root}")
+    manifest_hash = None
+    split_config_hash = None
+    if args.manifest:
+        all_files, manifest_hash = gather_manifest(Path(args.manifest), Path(args.data_root))
+        report_path = Path(args.manifest).with_suffix(".report.json")
+        if report_path.is_file():
+            split_config_hash = json.loads(report_path.read_text()).get("split_config_sha256")
+        print(f"[INFO] Found {len(all_files)} clips in {args.manifest}")
+    else:
+        all_files = [(label, path, scene, None, None, None) for label, path, scene in gather_clips(clips_root)]
+        print(f"[INFO] Found {len(all_files)} labeled clips under {clips_root}")
 
     bg_cache = {}
     processed = 0
-    for i, (lbl, f, scene_dir) in enumerate(all_files):
+    model_hash = sha256_file(Path(args.model))
+    for i, (lbl, f, scene_dir, split, clip_id, source_row) in enumerate(all_files):
         if args.limit and processed >= args.limit:
             break
 
@@ -1040,8 +1101,17 @@ def main():
             bg_data = bg_cache.get(bg_key)
 
         t0 = time.time()
+        artifact_root = out_dir / split if split else out_dir
+        extra = {
+            "estimator": "edgepose-unet-v2-v6",
+            "checkpoint_sha256": model_hash,
+            "manifest_sha256": manifest_hash,
+            "split_config_sha256": split_config_hash,
+        }
+        if source_row:
+            extra.update({"clip_id": source_row["clip_id"], "source_sha256": source_row["source_sha256"]})
         ok = process_clip(
-            npz_path=f, label_name=lbl, model=model, device=device, out_dir=out_dir,
+            npz_path=f, label_name=lbl, model=model, device=device, out_dir=artifact_root,
             batch_size=args.batch_size, use_soft=args.use_soft, beta=args.beta,
             heatmap_thresh=args.heatmap_thresh, min_kps=args.min_kps,
             no_roi_mask=args.no_roi_mask, roi_conf=args.roi_conf,
@@ -1051,7 +1121,8 @@ def main():
             bg_close=args.bg_close, bg_dilate=args.bg_dilate, mask_thresh=args.mask_thresh,
             med_window=args.med_window, ema=args.ema, save_video=args.save_video,
             vis_mask=args.vis_mask,
-            fps_default=args.fps_default, overwrite=args.overwrite
+            fps_default=args.fps_default, overwrite=args.overwrite,
+            output_stem=clip_id, model_info_extra=extra,
         )
         dt = time.time() - t0
         processed += 1 if ok else 0
@@ -1059,12 +1130,23 @@ def main():
 
     # Write a small manifest
     manifest = {
-        "model_path": str(Path(args.model).resolve()),
-        "clips_root": str(clips_root.resolve()),
-        "out_dir": str(out_dir.resolve()),
+        "model_path": Path(args.model).name,
+        "model_sha256": model_hash,
+        "manifest": Path(args.manifest).name if args.manifest else None,
+        "manifest_sha256": manifest_hash,
+        "split_config_sha256": split_config_hash,
+        "clips_root": clips_root.as_posix() if not args.manifest else None,
+        "out_dir": out_dir.as_posix(),
         "total": len(all_files),
         "processed": processed,
-        "args": vars(args),
+        "args": {
+            **vars(args),
+            "model": Path(args.model).name,
+            "manifest": Path(args.manifest).name if args.manifest else None,
+            "data_root": Path(args.data_root).name,
+            "out_dir": out_dir.as_posix(),
+            "clips_root": Path(args.clips_root).name if args.clips_root else None,
+        },
     }
     with open(out_dir/"run_manifest.json", "w") as fp:
         json.dump(manifest, fp, indent=2)

@@ -1,0 +1,25 @@
+schema_version: 1
+sequence_length: 24
+batch_size: 64
+max_epochs: 75
+early_stopping_patience: 7
+weight_decay: 0.0001
+gradient_norm: 1.0
+num_workers: 0
+feature_defaults:
+  kp_conf_threshold: 0.30
+  min_kps: 6
+  ema: 0.0
+stage1:
+  hidden_size: 128
+  mlp_size: 128
+  dropout: 0.10
+  learning_rate: 0.001
+  kp_conf_threshold: [0.20, 0.30, 0.40, 0.50]
+  min_kps: [4, 6, 8]
+stage2:
+  hidden_size: [64, 128]
+  mlp_size: [64, 128]
+  dropout: [0.10, 0.30]
+  learning_rate: [0.0003, 0.001]
+

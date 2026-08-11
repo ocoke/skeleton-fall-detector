@@ -1,0 +1,67 @@
+schema_version: 1
+name: fall_split_v1
+splits:
+  train:
+    - default_20251021_233540
+    - default_20251021_233700
+    - default_20251021_233738
+    - default_20251021_233838
+    - default_20251021_234008
+    - default_20251021_234033
+    - default_20251021_234056
+    - default_20251021_234351
+    - default_20251021_234529
+    - default_20251021_234607
+    - default_20251021_234639
+    - default_20251021_234835
+    - default_20251021_234900
+    - default_20251021_234951
+    - default_20251021_235054
+    - default_20251021_235118
+    - default_20251021_235149
+    - default_20251021_235430
+    - default_20251021_235453
+    - default_20251127_124426
+    - default_20251127_124552
+    - default_20251127_124654
+    - default_20251127_124816
+    - default_20251127_124922
+    - default_20251127_125110
+    - default_20251127_125204
+    - default_20251127_125647
+    - default_20251127_125905
+    - default_20251127_125942
+    - default_20251127_130023
+    - default_20251127_130114
+    - default_20251127_130612
+    - default_20251127_130900
+    - default_20251127_130940
+    - default_20251127_131037
+    - default_20251127_131246
+  val:
+    - default_20251021_233938
+    - default_20251021_234423
+    - default_20251021_234730
+    - default_20251021_235016
+    - default_20251021_235203
+    - default_20251021_235342
+    - default_20251127_124516
+    - default_20251127_124955
+    - default_20251127_125433
+    - default_20251127_130744
+  test:
+    - default_20251021_233639
+    - default_20251021_233856
+    - default_20251021_235851
+    - default_20251127_125017
+    - default_20251127_125529
+    - default_20260101_190038
+    - default_20260101_190148
+    - default_20260101_190457
+    - default_20260101_190550
+expected_counts:
+  train: {neg: 787, pos: 137, total: 924}
+  val: {neg: 168, pos: 30, total: 198}
+  test: {neg: 168, pos: 30, total: 198}
+  all: {neg: 1123, pos: 197, total: 1320}
+
