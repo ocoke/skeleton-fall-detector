@@ -43,6 +43,7 @@ def decode_json_scalar(value) -> Dict[str, object]:
 
 def validate_provenance(pose_files: List[Path]) -> Dict[str, object]:
     estimators = set()
+    model_ids = set()
     checkpoint_hashes = set()
     schema_versions = set()
     manifest_hashes = set()
@@ -53,16 +54,19 @@ def validate_provenance(pose_files: List[Path]) -> Dict[str, object]:
             info = decode_json_scalar(archive["model_json"])
         estimator = info.get("estimator", info.get("arch", "unknown"))
         estimators.add(str(estimator))
+        if info.get("model_id"):
+            model_ids.add(str(info["model_id"]))
         if info.get("checkpoint_sha256"):
             checkpoint_hashes.add(str(info["checkpoint_sha256"]))
         if info.get("pose_schema_version") is not None:
             schema_versions.add(int(info["pose_schema_version"]))
         if info.get("manifest_sha256"):
             manifest_hashes.add(str(info["manifest_sha256"]))
-    if len(estimators) != 1 or len(checkpoint_hashes) > 1 or len(schema_versions) > 1 or len(manifest_hashes) > 1:
+    if len(estimators) != 1 or len(model_ids) > 1 or len(checkpoint_hashes) > 1 or len(schema_versions) > 1 or len(manifest_hashes) > 1:
         raise ValueError("pose run mixes incompatible estimator provenance")
     return {
         "estimator": next(iter(estimators)),
+        "model_id": next(iter(model_ids), None),
         "checkpoint_sha256": next(iter(checkpoint_hashes), None),
         "pose_schema_version": next(iter(schema_versions), None),
         "manifest_sha256": next(iter(manifest_hashes), None),

@@ -1,0 +1,28 @@
+schema_version: 2
+dataset_id: event_dataset_v2
+folds: 5
+sequence_length: 24
+cadence_fps: 8
+batch_size: 64
+max_epochs: 75
+early_stopping_patience: 7
+weight_decay: 0.0001
+gradient_norm: 1.0
+num_workers: 0
+stage1:
+  hidden_size: 64
+  mlp_size: 64
+  dropout: 0.1
+  learning_rate: 0.001
+  seed: 42
+  kp_conf_threshold: [0.20, 0.30, 0.40]
+  min_kps: [4, 6, 8]
+  feature_variant: [f6, f4_geometry]
+  pose_dropout_probability: [0.0, 0.2]
+stage2:
+  hidden_size: [64, 128]
+  mlp_size: [64, 128]
+  dropout: [0.1, 0.3]
+  learning_rate: [0.0003, 0.001]
+seeds: [42, 314, 2026]
+

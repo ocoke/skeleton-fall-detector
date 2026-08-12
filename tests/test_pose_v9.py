@@ -7,9 +7,9 @@ import numpy as np
 import pytest
 
 from src.process.pose import (
-    Candidate, TemporalAssociator, V9_CHECKPOINT_SHA256, candidates_from_result,
-    depth_to_v9_image, padded_to_raw_xy, process_row, raw_to_padded_xy,
-    selections_to_arrays, verify_checkpoint, verify_ultralytics_version,
+    Candidate, TemporalAssociator, candidates_from_result,
+    _write_overlay, depth_to_v9_image, padded_to_raw_xy, process_row, raw_to_padded_xy,
+    model_file_identity, selections_to_arrays, verify_checkpoint, verify_ultralytics_version,
 )
 from src.model.dataset import PoseSequenceDataset
 from src.model.model import PoseGRUAttnClassifier
@@ -86,7 +86,7 @@ def test_archive_contract_with_fake_predictor(tmp_path):
             return selected
 
     output = tmp_path / "run" / "train" / "pos" / "clip_abc.pose.npz"
-    model_info = {"pose_schema_version": 9, "checkpoint_sha256": "model", "manifest_sha256": "manifest"}
+    model_info = {"pose_schema_version": 9, "model_id": "test-model", "model_file_size": 1, "model_file_mtime_ns": 1, "preprocessing_id": "test", "joint_threshold": .30, "minimum_joints": 6}
     process_row(row, Fake(), tmp_path, output, model_info, batch_size=2, imgsz=256, det_conf=0.25, kp_conf_threshold=0.30, min_kps=6, track_max_gap=2, device="cpu")
     with np.load(output, allow_pickle=False) as archive:
         assert archive["xy_240"].shape == (3, 17, 2)
@@ -101,10 +101,53 @@ def test_archive_contract_with_fake_predictor(tmp_path):
     assert label.item() == 1 and logits.shape == (1,)
 
 
+def test_overlay_uses_h264_and_writes_padded_frame(tmp_path, monkeypatch):
+    import cv2
+
+    requested_codecs = []
+    written_frames = []
+
+    class FakeWriter:
+        def isOpened(self): return True
+        def write(self, frame): written_frames.append(frame.copy())
+        def release(self): pass
+
+    def fake_fourcc(*letters):
+        requested_codecs.append("".join(letters))
+        return 1234
+
+    monkeypatch.setattr(cv2, "VideoWriter_fourcc", fake_fourcc)
+    monkeypatch.setattr(cv2, "VideoWriter", lambda *args, **kwargs: FakeWriter())
+
+    frame = np.full((180, 240, 3), 127, dtype=np.uint8)
+    arrays = {
+        "detected": np.zeros(1, dtype=np.uint8),
+        "bbox_xyxy_raw": np.full((1, 4), np.nan, dtype=np.float32),
+        "xy_240": np.full((1, 17, 2), np.nan, dtype=np.float32),
+        "kp_conf": np.zeros((1, 17), dtype=np.float32),
+        "present": np.zeros(1, dtype=np.uint8),
+        "det_conf": np.zeros(1, dtype=np.float32),
+        "frame_conf": np.zeros(1, dtype=np.float32),
+    }
+    _write_overlay(tmp_path / "overlay.mp4", [frame], arrays, fps=8)
+
+    assert requested_codecs == ["avc1"]
+    assert len(written_frames) == 1
+    assert written_frames[0].shape == (240, 240, 3)
+    assert np.all(written_frames[0][30:210, :, :] == 127)
+
+
 def test_checkpoint_mismatch_fails_before_loading(tmp_path):
     path = tmp_path / "bad.pt"; path.write_bytes(b"bad")
     with pytest.raises(ValueError, match="size mismatch"):
-        verify_checkpoint(path)
+        verify_checkpoint(path, expected_size=4)
+
+
+def test_flexible_model_identity_hash_is_opt_in(tmp_path):
+    path = tmp_path / "model.pt"; path.write_bytes(b"replaceable-model")
+    normal = model_file_identity(path, "tof-pose-v9-dev", "test", False)
+    strict = model_file_identity(path, "tof-pose-v9-release", None, True)
+    assert "sha256" not in normal and len(strict["sha256"]) == 64
 
 
 def test_coco_order_matches_gru_indices():
@@ -118,7 +161,7 @@ def test_real_checkpoint_smoke():
     model_path = os.environ.get("V9_MODEL_PATH")
     if not model_path:
         pytest.skip("V9_MODEL_PATH is not set")
-    path = Path(model_path); verify_checkpoint(path, V9_CHECKPOINT_SHA256); verify_ultralytics_version()
+    path = Path(model_path); verify_checkpoint(path); verify_ultralytics_version()
     from ultralytics import YOLO
     results = YOLO(str(path), task="pose").predict(source=[np.zeros((180, 240, 3), np.uint8)], imgsz=256, conf=0.25, device="cpu", verbose=False)
     assert len(results) == 1

@@ -128,6 +128,15 @@ def validate_bundle_provenance(bundle: dict[str, Any], data_root: Path) -> None:
         raise ValueError(f"pose run manifest not found: {run_path}")
     run = json.loads(run_path.read_text(encoding="utf-8")); model = run.get("model", {})
     estimator = bundle.get("estimator", {}); data = bundle.get("data", {})
+    if bundle.get("format_version") == 2:
+        comparisons = {
+            "model ID": (estimator.get("model_id"), model.get("model_id")),
+            "pose schema": (estimator.get("pose_schema_version"), model.get("pose_schema_version")),
+        }
+        for label, (checkpoint_value, run_value) in comparisons.items():
+            if checkpoint_value in (None, "") or checkpoint_value != run_value:
+                raise ValueError(f"checkpoint/data provenance mismatch for {label}")
+        return
     comparisons = {
         "estimator name": (estimator.get("name"), model.get("estimator")),
         "pose checkpoint": (estimator.get("checkpoint_sha256"), model.get("checkpoint_sha256")),

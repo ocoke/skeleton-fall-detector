@@ -15,6 +15,5 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
-      - run: python -c "import ultralytics; assert ultralytics.__version__ == '8.4.103'"
+      - run: python -c "import ultralytics; v=tuple(map(int, ultralytics.__version__.split('.')[:3])); assert (8,4,103) <= v < (9,0,0)"
       - run: python -m pytest -q
-

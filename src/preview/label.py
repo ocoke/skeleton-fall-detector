@@ -5,12 +5,18 @@ import cv2
 from datetime import datetime
 
 def list_npz(clips_roots):
-    files = []
+    files = set()
     for r in clips_roots:
-        files += glob.glob(os.path.join(r, "**", "*.npz"), recursive=True)
-    files = [f for f in files if os.path.isfile(f)]
-    files.sort()
-    return files
+        files.update(glob.glob(os.path.join(r, "**", "*.npz"), recursive=True))
+    # This is the legacy clip labeler. Full session archives and extracted pose
+    # archives need different interfaces and must not enter its work queue.
+    clips = [
+        f for f in files
+        if os.path.isfile(f)
+        and os.path.basename(f).startswith("clip_")
+        and not f.endswith(".pose.npz")
+    ]
+    return sorted(clips)
 
 def load_labels(path):
     if os.path.isfile(path):
@@ -19,24 +25,24 @@ def load_labels(path):
 
 def save_labels(path, store):
     store["updated"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w") as f: json.dump(store, f, indent=2)
     os.replace(tmp, path)
 
-def show_clip(npz_path, conf_thr=0, fps=8):
-    with np.load(npz_path) as Z:
+def show_clip(npz_path, fps=8):
+    with np.load(npz_path, allow_pickle=False) as Z:
         depth = Z["depth"].astype(np.float32)  # (T,H,W) [0,1]
         conf  = Z["conf"].astype(np.float32)   # (T,H,W) [0,1]
-        meta  = Z.get("meta_json", None)
-        meta_str = ""
-        if meta is not None:
-            try: meta_str = str(meta.tolist())
-            except: meta_str = str(meta)
+    if depth.ndim != 3 or conf.shape != depth.shape or depth.shape[0] == 0:
+        raise ValueError(f"invalid clip arrays in {npz_path}")
     T, H, W = depth.shape
     t = 0; paused=False
     last_ts = time.time()
 
     while True:
+        conf_thr = cv2.getTrackbarPos("conf_thr (preview)", "labeler")
         frame = (depth[t] * 255.0).astype(np.uint8)  # (H,W)
         if conf_thr > 0:
             m = conf[t] < (conf_thr/255.0)
@@ -50,6 +56,7 @@ def show_clip(npz_path, conf_thr=0, fps=8):
         key = cv2.waitKey(1) & 0xFF
         if key == ord(' '): paused = not paused
         elif key == ord('q'): return "quit", None
+        elif key == ord('b'): return "back", None
         elif key in (ord('1'), ord('0'), ord('u'), ord('k')):
             label = {ord('1'):1, ord('0'):0, ord('u'):-1, ord('k'):None}[key]
             return "labeled", label
@@ -70,30 +77,37 @@ def main():
     ap.add_argument("--labels_out", default="./labels.json")
     ap.add_argument("--resume_from", type=int, default=0)
     ap.add_argument("--preview_fps", type=int, default=8)
+    ap.add_argument("--relabel", action="store_true", help="include clips already present in labels_out")
     args = ap.parse_args()
 
-    files = list_npz(args.clips_roots)
-    if not files:
-        print("No NPZ clips found.")
-        return
-    print(f"Found {len(files)} clips.")
-
+    all_files = list_npz(args.clips_roots)
     store = load_labels(args.labels_out)
+    labeled = store.get("items", {})
+    if not isinstance(labeled, dict):
+        raise ValueError("labels JSON must contain an items object")
+    files = all_files if args.relabel else [f for f in all_files if f not in labeled]
+    if not files:
+        print("No unlabeled NPZ clips found." if all_files else "No NPZ clips found.")
+        return
+    print(f"Found {len(all_files)} clips; queued {len(files)}.")
 
     # Open UI
     cv2.namedWindow("labeler", cv2.WINDOW_AUTOSIZE)
     cv2.createTrackbar("conf_thr (preview)", "labeler", 0, 255, lambda v: None)
 
+    if args.resume_from < 0 or args.resume_from >= len(files):
+        raise ValueError(f"resume_from must be between 0 and {len(files) - 1}")
     i = args.resume_from
-    print(files[i:])
     while i < len(files):
         f = files[i]
-        conf_thr = cv2.getTrackbarPos("conf_thr (preview)", "labeler")
-        status, label = show_clip(f, conf_thr=conf_thr, fps=args.preview_fps)
+        status, label = show_clip(f, fps=args.preview_fps)
 
         if status == "quit":
             print("Quitting… saving labels.")
             break
+        if status == "back":
+            i = max(0, i - 1)
+            continue
         if status == "labeled":
             if label is not None:
                 store["items"][f] = {"label": int(label),
@@ -106,14 +120,9 @@ def main():
                 print(f"[skip] {f}")
                 i += 1
 
-        # quick back with 'b' in the main window (after returning)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord('b') and i > 0:
-            i -= 1
-
     save_labels(args.labels_out, store)
     cv2.destroyAllWindows()
-    print(f"Done. Labeled: {sum(1 for v in store['items'].values() if 'label' in v)} / {len(files)}")
+    print(f"Done. Stored labels: {sum(1 for v in store['items'].values() if 'label' in v)}")
 
 if __name__ == "__main__":
     main()

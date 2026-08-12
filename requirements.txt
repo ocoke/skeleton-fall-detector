@@ -2,7 +2,7 @@ numpy>=1.26,<3
 opencv-python>=4.8,<5
 torch>=2.6,<3
 torchvision>=0.21,<1
-ultralytics==8.4.103
+ultralytics>=8.4.103,<9
 PyYAML>=6,<7
+scipy>=1.11,<2
 pytest>=8,<9
-

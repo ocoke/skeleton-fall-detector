@@ -133,3 +133,36 @@ def build_sequence_features(xy_240: np.ndarray, kp_conf: np.ndarray, present: np
         X[t, :, 2:4] = np.where(V, dv, 0.0)
 
     return X, valid_t
+
+
+def build_sequence_features_geometry(
+    xy_240: np.ndarray, kp_conf: np.ndarray, present: np.ndarray,
+    ema: float = 0.0, conf_thresh: float = 0.30,
+):
+    """Build unweighted normalized x/y/velocity geometry features."""
+    time_count = xy_240.shape[0]
+    features = np.zeros((time_count, K, 4), dtype=np.float32)
+    valid = np.zeros((time_count, K), dtype=bool)
+    coordinates = xy_240.copy()
+    if 0.0 < ema < 1.0:
+        for joint in range(K):
+            previous = None
+            for frame in range(time_count):
+                okay = present[frame] > 0 and kp_conf[frame, joint] >= conf_thresh and np.isfinite(coordinates[frame, joint]).all()
+                if not okay: previous = None; continue
+                if previous is None: previous = coordinates[frame, joint].copy()
+                else:
+                    coordinates[frame, joint] = ema * previous + (1.0 - ema) * coordinates[frame, joint]
+                    previous = coordinates[frame, joint].copy()
+    for frame in range(time_count):
+        finite = np.isfinite(coordinates[frame]).all(axis=1)
+        mask = finite & (kp_conf[frame] >= conf_thresh) & (present[frame] > 0)
+        valid[frame] = mask
+        if not mask.any(): continue
+        center, scale = _safe_center_scale(coordinates[frame], kp_conf[frame])
+        normalized = np.nan_to_num((coordinates[frame] - center) / (scale + 1e-6), nan=0.0, posinf=0.0, neginf=0.0)
+        features[frame, mask, :2] = normalized[mask]
+    for frame in range(1, time_count):
+        both = valid[frame] & valid[frame - 1]
+        features[frame, both, 2:4] = features[frame, both, :2] - features[frame - 1, both, :2]
+    return features, valid
